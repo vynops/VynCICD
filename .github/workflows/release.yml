@@ -1,0 +1,61 @@
+name: Publish signed application release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release tag (vX.Y.Z)'
+        required: true
+      compatibility:
+        description: 'Publisher confirmation: unchanged client data formats, no migrations or dependency changes'
+        required: true
+permissions:
+  contents: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: node --test tests/updater.test.mjs tests/updater-api.test.mjs tests/app-workflows.test.mjs tests/first-login.test.mjs
+      - run: npm run build
+      - name: Package exact checked-out application files
+        env:
+          RELEASE_KEY: ${{ secrets.VYNCICD_RELEASE_ED25519_PRIVATE_KEY }}
+          VERSION: ${{ inputs.version }}
+          COMPATIBILITY: ${{ inputs.compatibility }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/vyncicd-release-key.pem"
+          statement="$RUNNER_TEMP/vyncicd-compatibility.txt"
+          trap 'rm -f "$key" "$statement"' EXIT
+          printf '%s' "$RELEASE_KEY" > "$key"
+          printf '%s' "$COMPATIBILITY" > "$statement"
+          VYNCICD_RELEASE_KEY_FILE="$key" node ops/updater/release.mjs \
+            "$GITHUB_WORKSPACE" "$RUNNER_TEMP/vyncicd-release.json" \
+            "$VERSION" "$GITHUB_SHA" "$statement"
+          VYNCICD_RELEASE_KEY_FILE="$key" node --input-type=module -e '
+            import crypto from "node:crypto"; import fs from "node:fs"
+            import { verifyPackage, verifyEnvelope } from "./ops/updater/protocol.mjs"
+            const pub = crypto.createPublicKey(fs.readFileSync(process.env.VYNCICD_RELEASE_KEY_FILE)).export({ type: "spki", format: "pem" })
+            const out = process.env.RUNNER_TEMP + "/vyncicd-release.json"
+            const bundle = JSON.parse(fs.readFileSync(out, "utf8"))
+            verifyPackage(bundle, pub); verifyEnvelope(JSON.parse(fs.readFileSync(out + ".manifest.json", "utf8")), pub)
+            if (bundle.manifest.commit !== process.env.GITHUB_SHA || bundle.manifest.version !== process.env.VERSION) throw new Error("Release metadata mismatch")'
+      - name: Publish GitHub release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          gh release create "$VERSION" \
+            "$RUNNER_TEMP/vyncicd-release.json" \
+            "$RUNNER_TEMP/vyncicd-release.json.manifest.json" \
+            --target "$GITHUB_SHA" --title "$VERSION" --generate-notes
