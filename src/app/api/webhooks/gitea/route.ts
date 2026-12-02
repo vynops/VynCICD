@@ -43,7 +43,7 @@ export async function POST(req: NextRequest) {
   const repoPayload = payload.repository as Record<string, unknown>
   const fullName = (repoPayload?.full_name as string) ?? ''
 
-  const created = processWebhookPush({ fullName, branch, commit, commitMessage, author, authorEmail, provider: 'gitea' })
+  const created = processWebhookPush({ fullName, branch, commit, commitMessage, author, authorEmail, provider: 'gitea' }, req)
 
   if (created.length === 0)
     return NextResponse.json({ ok: true, message: 'no matching pipelines', fullName, branch })

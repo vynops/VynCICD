@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
+import { isDesignatedSuperAdmin } from '@/lib/user-store'
 
 export async function GET() {
   const session = await getSession()
@@ -7,5 +8,6 @@ export async function GET() {
   return NextResponse.json({
     id: session.id, email: session.email, name: session.name, role: session.role,
     mustChangePassword: session.mustChangePassword,
+    superAdmin: isDesignatedSuperAdmin(session.id),
   })
 }

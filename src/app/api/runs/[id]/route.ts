@@ -4,6 +4,7 @@ import { createIncident, loadIncidents } from '@/lib/oncall-store'
 import { getSettings } from '@/lib/settings-store'
 import { notifyBuildFailed, notifyBuildSucceeded, notifyIncidentOpened } from '@/lib/notifier'
 import { requireRole } from '@/lib/auth'
+import { recordAuditBestEffort } from '@/lib/audit-store'
 
 const RUNNER_SECRET = process.env.RUNNER_SECRET ?? process.env.VYNCICD_SECRET ?? ''
 
@@ -68,10 +69,21 @@ export async function PATCH(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params
-  if (!authRunner(req)) return NextResponse.json({ error: 'unauthorized' }, { status: 401 })
+  if (!authRunner(req)) {
+    recordAuditBestEffort('anonymous', 'pipeline.run.complete', 'denied', 'reason=invalid_runner_auth', req)
+    return NextResponse.json({ error: 'unauthorized' }, { status: 401 })
+  }
 
-  const body = await req.json() as { status: PipelineRunStatus; error?: string; finishedAt?: string; durationMs?: number }
-  if (!body.status) return NextResponse.json({ error: 'status required' }, { status: 400 })
+  let body: { status: PipelineRunStatus; error?: string; finishedAt?: string; durationMs?: number }
+  try { body = await req.json() } catch {
+    recordAuditBestEffort('runner', 'pipeline.run.complete', 'failed', `run=${id};reason=invalid_json`, req)
+    return NextResponse.json({ error: 'Invalid run JSON.' }, { status: 400 })
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)
+    || !['pending', 'running', 'success', 'failed', 'cancelled', 'skipped'].includes(body.status)) {
+    recordAuditBestEffort('runner', 'pipeline.run.complete', 'failed', `run=${id};reason=status_required`, req)
+    return NextResponse.json({ error: 'A valid run status is required.' }, { status: 400 })
+  }
 
   const now = new Date().toISOString()
   const isTerminal = body.status === 'success' || body.status === 'failed' || body.status === 'cancelled'
@@ -94,7 +106,14 @@ export async function PATCH(
     ...(durationMs !== undefined ? { durationMs } : {}),
   })
 
-  if (!updated) return NextResponse.json({ error: 'not found' }, { status: 404 })
+  if (!updated) {
+    recordAuditBestEffort('runner', 'pipeline.run.complete', 'failed', `run=${id};reason=run_not_found`, req)
+    return NextResponse.json({ error: 'not found' }, { status: 404 })
+  }
+  if (previous?.status !== body.status && ['success', 'failed', 'cancelled'].includes(body.status)) {
+    recordAuditBestEffort('runner', 'pipeline.run.complete', body.status === 'success' ? 'succeeded' : body.status,
+      `pipeline=${updated.pipelineId};run=${id};status=${body.status}`, req)
+  }
 
   // Auto-create incident if run transitions to failed
   let createdIncident: ReturnType<typeof createIncident> | null = null

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireRole } from '@/lib/auth'
 import { loadPipelines, savePipelines, loadRepos, type Pipeline } from '@/lib/data-store'
+import { recordAuditBestEffort } from '@/lib/audit-store'
 import crypto from 'crypto'
 
 export async function GET(req: NextRequest) {
@@ -11,26 +12,50 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   const auth = await requireRole(req, 'admin')
-  if (auth instanceof NextResponse) return auth
+  if (auth instanceof NextResponse) {
+    recordAuditBestEffort('anonymous', 'pipeline.create', 'denied', `http=${auth.status}`, req)
+    return auth
+  }
 
-  const body = await req.json()
+  let body: {
+    name?: string; repoId?: string; branch?: string; triggerOn?: Pipeline['triggerOn']
+    stages?: Pipeline['stages']; environments?: Pipeline['environments']; executionMode?: Pipeline['executionMode']
+    jenkinsJob?: string; jenkinsfilePath?: string; jenkinsParameters?: Record<string, string>
+    argoCdApplication?: string; argoCdProject?: string
+  }
+  try { body = await req.json() } catch {
+    recordAuditBestEffort(auth.id, 'pipeline.create', 'failed', 'reason=invalid_json', req)
+    return NextResponse.json({ error: 'Invalid pipeline JSON.' }, { status: 400 })
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    recordAuditBestEffort(auth.id, 'pipeline.create', 'failed', 'reason=invalid_body', req)
+    return NextResponse.json({ error: 'Invalid pipeline details.' }, { status: 400 })
+  }
   const { name, repoId, branch, triggerOn, stages, environments, executionMode, jenkinsJob, jenkinsfilePath, jenkinsParameters, argoCdApplication, argoCdProject } = body
 
-  if (!name || !repoId || !branch) {
+  if (typeof name !== 'string' || !name || typeof repoId !== 'string' || !repoId
+    || typeof branch !== 'string' || !branch) {
+    recordAuditBestEffort(auth.id, 'pipeline.create', 'failed', 'reason=required_fields_missing', req)
     return NextResponse.json({ error: 'name, repoId, and branch are required' }, { status: 400 })
   }
   if (executionMode === 'native' && !stages?.length) {
+    recordAuditBestEffort(auth.id, 'pipeline.create', 'failed', 'reason=native_stage_required', req)
     return NextResponse.json({ error: 'native pipelines require at least one stage' }, { status: 400 })
   }
   if (executionMode === 'jenkinsfile' && !jenkinsJob) {
+    recordAuditBestEffort(auth.id, 'pipeline.create', 'failed', 'reason=jenkins_job_required', req)
     return NextResponse.json({ error: 'jenkinsJob is required for Jenkinsfile pipelines' }, { status: 400 })
   }
   if (executionMode === 'argocd' && !argoCdApplication) {
+    recordAuditBestEffort(auth.id, 'pipeline.create', 'failed', 'reason=argocd_application_required', req)
     return NextResponse.json({ error: 'argoCdApplication is required for Argo CD pipelines' }, { status: 400 })
   }
 
   const repo = loadRepos().find(r => r.id === repoId)
-  if (!repo) return NextResponse.json({ error: 'repo not found' }, { status: 404 })
+  if (!repo) {
+    recordAuditBestEffort(auth.id, 'pipeline.create', 'failed', 'reason=repository_not_found', req)
+    return NextResponse.json({ error: 'repo not found' }, { status: 404 })
+  }
 
   const now = new Date().toISOString()
   const pipeline: Pipeline = {
@@ -41,7 +66,7 @@ export async function POST(req: NextRequest) {
     executionMode: executionMode === 'jenkinsfile' || executionMode === 'argocd' ? executionMode : 'native',
     branch,
     triggerOn: triggerOn ?? ['push'],
-    stages,
+    stages: stages ?? [],
     environments: environments ?? [],
     enabled: true,
     createdAt: now,
@@ -53,6 +78,7 @@ export async function POST(req: NextRequest) {
   const pipelines = loadPipelines()
   pipelines.push(pipeline)
   savePipelines(pipelines)
+  recordAuditBestEffort(auth.id, 'pipeline.create', 'succeeded', `pipeline=${pipeline.id};mode=${pipeline.executionMode}`, req)
 
   return NextResponse.json(pipeline, { status: 201 })
 }

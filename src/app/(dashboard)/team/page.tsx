@@ -14,7 +14,7 @@ const ROLE_BADGE: Record<string, string> = {
   viewer: 'bg-blue-500/15 text-blue-400 border-blue-500/30',
 }
 const ROLE_DESC: Record<string, string> = {
-  admin:  'Full access — manage users, settings, and all resources',
+  admin:  'Manage users, settings, and resources; the designated super-admin approves updates',
   editor: 'Can trigger pipelines and manage incidents',
   viewer: 'Read-only access to all dashboards',
 }
@@ -72,8 +72,8 @@ function UserModal({ user, onClose, onSave }: { user?: User; onClose: () => void
             <label className="text-[11px] text-slate-400 block mb-1.5">Role</label>
             <div className="grid grid-cols-3 gap-2">
               {(['admin', 'editor', 'viewer'] as const).map(r => (
-                <button key={r} onClick={() => setRole(r)}
-                  className={cn('py-2 rounded-lg text-xs font-bold capitalize border transition-colors', role === r ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40' : 'bg-slate-900 text-slate-400 border-slate-700 hover:border-slate-600')}>
+                <button key={r} onClick={() => setRole(r)} disabled={user?.superAdmin === true && r !== 'admin'}
+                  className={cn('py-2 rounded-lg text-xs font-bold capitalize border transition-colors disabled:opacity-40', role === r ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40' : 'bg-slate-900 text-slate-400 border-slate-700 hover:border-slate-600')}>
                   {r}
                 </button>
               ))}
@@ -193,6 +193,7 @@ export default function TeamPage() {
                 <td className="px-4 py-3 hidden sm:table-cell text-slate-400 font-mono">{u.email}</td>
                 <td className="px-4 py-3">
                   <span className={cn('text-[10px] font-bold px-1.5 py-0.5 rounded border capitalize', ROLE_BADGE[u.role])}>{u.role}</span>
+                  {u.superAdmin && <span className="ml-1.5 text-[9px] bg-amber-500/10 text-amber-300 px-1.5 py-0.5 rounded-full">Super Admin</span>}
                 </td>
                 <td className="px-4 py-3 hidden sm:table-cell">
                   <span className={cn('text-[10px] font-bold px-1.5 py-0.5 rounded border', u.active ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30' : 'bg-slate-500/15 text-slate-400 border-slate-500/30')}>
@@ -205,11 +206,11 @@ export default function TeamPage() {
                 {isAdmin && (
                   <td className="px-4 py-3">
                     <div className="flex items-center gap-2 justify-end">
-                      <button onClick={() => setEditUser(u)} disabled={busyId !== null} className="text-[10px] text-slate-500 hover:text-white border border-slate-700 px-2 py-1 rounded-lg transition-colors">Edit</button>
-                      <button onClick={() => toggleUserActive(u)} title={u.active ? 'Deactivate account' : 'Activate account'} aria-label={u.active ? 'Deactivate account' : 'Activate account'} className={cn('transition-colors disabled:opacity-30', u.active ? 'text-emerald-400 hover:text-emerald-300' : 'text-slate-500 hover:text-white')} disabled={u.id === me?.id || busyId !== null}>
+                      <button onClick={() => setEditUser(u)} disabled={busyId !== null || (u.superAdmin === true && u.id !== me?.id)} className="text-[10px] text-slate-500 hover:text-white border border-slate-700 px-2 py-1 rounded-lg transition-colors disabled:opacity-30">Edit</button>
+                      <button onClick={() => toggleUserActive(u)} title={u.active ? 'Deactivate account' : 'Activate account'} aria-label={u.active ? 'Deactivate account' : 'Activate account'} className={cn('transition-colors disabled:opacity-30', u.active ? 'text-emerald-400 hover:text-emerald-300' : 'text-slate-500 hover:text-white')} disabled={u.superAdmin === true || u.id === me?.id || busyId !== null}>
                         <Power className="w-3.5 h-3.5" />
                       </button>
-                      <button onClick={() => deleteUser(u.id)} aria-label={`Delete ${u.name}`} className="text-red-400 hover:text-red-300 transition-colors disabled:opacity-30" disabled={u.id === me?.id || busyId !== null}>
+                      <button onClick={() => deleteUser(u.id)} aria-label={`Delete ${u.name}`} className="text-red-400 hover:text-red-300 transition-colors disabled:opacity-30" disabled={u.superAdmin === true || u.id === me?.id || busyId !== null}>
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     </div>

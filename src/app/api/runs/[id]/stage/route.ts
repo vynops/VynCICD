@@ -3,6 +3,7 @@ import { loadRuns, updateRun, savePipelines, loadPipelines, addDeployment, type 
 import { createIncident, loadIncidents } from '@/lib/oncall-store'
 import { getSettings } from '@/lib/settings-store'
 import { notifyBuildFailed, notifyBuildSucceeded, notifyDeployFailed, notifyIncidentOpened } from '@/lib/notifier'
+import { recordAuditBestEffort } from '@/lib/audit-store'
 
 const RUNNER_SECRET = process.env.RUNNER_SECRET ?? process.env.VYNCICD_SECRET ?? ''
 
@@ -36,19 +37,35 @@ export async function POST(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params
-  if (!authRunner(req)) return NextResponse.json({ error: 'unauthorized' }, { status: 401 })
+  if (!authRunner(req)) {
+    recordAuditBestEffort('anonymous', 'pipeline.run.stage', 'denied', 'reason=invalid_runner_auth', req)
+    return NextResponse.json({ error: 'unauthorized' }, { status: 401 })
+  }
 
-  const body = await req.json() as StageUpdate
-  if (!body.stage || !body.status) {
+  let body: StageUpdate
+  try { body = await req.json() } catch {
+    recordAuditBestEffort('runner', 'pipeline.run.stage', 'failed', `run=${id};reason=invalid_json`, req)
+    return NextResponse.json({ error: 'Invalid stage JSON.' }, { status: 400 })
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)
+    || typeof body.stage !== 'string' || !body.stage
+    || !['pending', 'running', 'success', 'failed', 'cancelled', 'skipped'].includes(body.status)) {
+    recordAuditBestEffort('runner', 'pipeline.run.stage', 'failed', `run=${id};reason=invalid_update`, req)
     return NextResponse.json({ error: 'stage and status required' }, { status: 400 })
   }
 
   const runs = loadRuns()
   const run = runs.find(r => r.id === id)
-  if (!run) return NextResponse.json({ error: 'run not found' }, { status: 404 })
+  if (!run) {
+    recordAuditBestEffort('runner', 'pipeline.run.stage', 'failed', `run=${id};reason=run_not_found`, req)
+    return NextResponse.json({ error: 'run not found' }, { status: 404 })
+  }
 
   const stageIdx = run.stages.findIndex(s => s.name === body.stage)
-  if (stageIdx === -1) return NextResponse.json({ error: 'stage not found' }, { status: 404 })
+  if (stageIdx === -1) {
+    recordAuditBestEffort('runner', 'pipeline.run.stage', 'failed', `run=${id};reason=stage_not_found`, req)
+    return NextResponse.json({ error: 'stage not found' }, { status: 404 })
+  }
 
   run.stages[stageIdx] = {
     ...run.stages[stageIdx],
@@ -84,6 +101,16 @@ export async function POST(
   })
 
   if (!updated) return NextResponse.json({ error: 'update failed' }, { status: 500 })
+  recordAuditBestEffort('runner', 'pipeline.run.stage', body.status,
+    `pipeline=${run.pipelineId};run=${id};stage=${body.stage}`, req)
+  if (run.stages[stageIdx].type === 'deploy' && body.status === 'failed') {
+    recordAuditBestEffort('runner', 'deployment.complete', 'failed',
+      `run=${id};environment=${run.stages[stageIdx].environment ?? 'unknown'}`, req)
+  }
+  if (run.status !== runStatus && ['success', 'failed', 'cancelled'].includes(runStatus)) {
+    recordAuditBestEffort('runner', 'pipeline.run.complete', runStatus === 'success' ? 'succeeded' : runStatus,
+      `pipeline=${run.pipelineId};run=${id};status=${runStatus}`, req)
+  }
 
   // Auto-create incident when a run transitions to failed
   let createdIncident: ReturnType<typeof createIncident> | null = null
@@ -112,7 +139,10 @@ export async function POST(
           author: run.author,
         })
       }
-    } catch { /* non-fatal */ }
+    } catch (error) {
+      console.error('[audit] Deployment record creation failed', error)
+      recordAuditBestEffort('runner', 'deployment.record', 'failed', `run=${id};reason=record_creation_failed`, req)
+    }
   }
 
   // Fire notifications for terminal transitions only once per run transition
@@ -193,7 +223,7 @@ export async function POST(
         const match = completedStage.manifest.match(/^\s*namespace:\s*(\S+)/m)
         if (match) k8sNamespace = match[1]
       }
-      addDeployment({
+      const deployment = addDeployment({
         runId: id,
         pipelineName: run.pipelineName,
         repoFullName: run.repoFullName,
@@ -210,6 +240,8 @@ export async function POST(
         ...(body.image ? { image: body.image } : {}),
         ...(k8sNamespace ? { k8sNamespace } : {}),
       })
+      recordAuditBestEffort('runner', 'deployment.complete', 'succeeded',
+        `deployment=${deployment.id};run=${id};environment=${completedStage.environment}`, req)
     } catch { /* non-fatal */ }
   }
 

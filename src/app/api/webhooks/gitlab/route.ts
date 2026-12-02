@@ -37,7 +37,7 @@ export async function POST(req: NextRequest) {
     ?? (payload.path_with_namespace as string)
     ?? ''
 
-  const created = processWebhookPush({ fullName, branch, commit, commitMessage, author, authorEmail, provider: 'gitlab' })
+  const created = processWebhookPush({ fullName, branch, commit, commitMessage, author, authorEmail, provider: 'gitlab' }, req)
 
   if (created.length === 0)
     return NextResponse.json({ ok: true, message: 'no matching pipelines', fullName, branch })

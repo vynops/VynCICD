@@ -1,7 +1,7 @@
 import { SignJWT, jwtVerify } from 'jose'
 import { cookies } from 'next/headers'
 import { NextRequest, NextResponse } from 'next/server'
-import { findUserById } from '@/lib/user-store'
+import { findUserById, isDesignatedSuperAdmin } from '@/lib/user-store'
 
 export interface SessionPayload {
   id: string
@@ -91,5 +91,14 @@ export async function requireRole(
     )
   }
   if (!hasRole(session, minimum)) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
+  return session
+}
+
+export async function requireSuperAdmin(req: NextRequest): Promise<SessionPayload | NextResponse> {
+  const session = await requireRole(req, 'admin')
+  if (session instanceof NextResponse) return session
+  if (!isDesignatedSuperAdmin(session.id)) {
+    return NextResponse.json({ error: 'Super-admin access is required.' }, { status: 403 })
+  }
   return session
 }

@@ -4,19 +4,30 @@ import { loadPipelines, savePipelines, loadRepos, addRun, updateRun, type StageR
 import { getSettings } from '@/lib/settings-store'
 import { triggerJenkinsJob } from '@/lib/jenkins'
 import { syncArgoApplication } from '@/lib/argocd'
+import { recordAuditBestEffort } from '@/lib/audit-store'
 
 export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const auth = await requireRole(req, 'editor')
-  if (auth instanceof NextResponse) return auth
+  if (auth instanceof NextResponse) {
+    recordAuditBestEffort('anonymous', 'pipeline.run.trigger', 'denied', `http=${auth.status}`, req)
+    return auth
+  }
 
   const { id } = await params
   const pipelines = loadPipelines()
   const idx = pipelines.findIndex(p => p.id === id)
-  if (idx === -1) return NextResponse.json({ error: 'Pipeline not found' }, { status: 404 })
+  if (idx === -1) {
+    recordAuditBestEffort(auth.id, 'pipeline.run.trigger', 'failed', `pipeline=${id};reason=not_found`, req)
+    return NextResponse.json({ error: 'Pipeline not found' }, { status: 404 })
+  }
 
   const pipeline = pipelines[idx]
-  if (!pipeline.enabled) return NextResponse.json({ error: 'Pipeline is disabled' }, { status: 409 })
+  if (!pipeline.enabled) {
+    recordAuditBestEffort(auth.id, 'pipeline.run.trigger', 'denied', `pipeline=${id};reason=disabled`, req)
+    return NextResponse.json({ error: 'Pipeline is disabled' }, { status: 409 })
+  }
   if (pipeline.executionMode === 'argocd' && !pipeline.argoCdApplication?.trim()) {
+    recordAuditBestEffort(auth.id, 'pipeline.run.trigger', 'failed', `pipeline=${id};reason=argocd_application_missing`, req)
     return NextResponse.json({ error: 'Configure an Argo CD application before triggering this pipeline.' }, { status: 400 })
   }
   const repos = loadRepos()
@@ -91,6 +102,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   const savedRun = updateRun(run.id, {}) ?? run
   pipelines[idx] = { ...pipeline, lastRunId: run.id, lastRunStatus: savedRun.status, lastRunAt: now, updatedAt: now }
   savePipelines(pipelines)
+  recordAuditBestEffort(auth.id, 'pipeline.run.trigger', savedRun.status === 'failed' ? 'failed' : 'succeeded',
+    `pipeline=${pipeline.id};run=${run.id};mode=${pipeline.executionMode ?? 'native'};status=${savedRun.status}`, req)
 
   console.log(`[manual-trigger] pipeline=${pipeline.name} run=${run.id}`)
   if (savedRun.status === 'failed') {

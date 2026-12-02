@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { requireRole } from '@/lib/auth'
 import { getSettings, saveSettings } from '@/lib/settings-store'
 import { CONFIGURED_MASK, SECRET_SETTING_FIELDS, maskSettings } from '@/lib/settings-fields'
+import { recordAudit, recordAuditBestEffort } from '@/lib/audit-store'
 
 const NUMBER_LIMITS: Record<string, [number, number]> = {
   defaultRetryCount: [0, 5], defaultTimeoutMinutes: [1, 360], buildConcurrency: [1, 20],
@@ -47,6 +48,14 @@ export async function POST(req: NextRequest) {
   for (const key of SECRET_SETTING_FIELDS) {
     if (body[key] === CONFIGURED_MASK) delete body[key]
   }
-  const updated = saveSettings(body)
-  return NextResponse.json(maskSettings(updated))
+  try {
+    recordAudit(auth.id, 'settings.save', 'requested', '', req)
+    const updated = saveSettings(body)
+    recordAudit(auth.id, 'settings.save', 'succeeded', '', req)
+    return NextResponse.json(maskSettings(updated))
+  } catch (error) {
+    console.error('[settings] Settings save or audit failed', error)
+    recordAuditBestEffort(auth.id, 'settings.save', 'failed', 'reason=save_or_audit_error', req)
+    return NextResponse.json({ error: 'Settings save or audit failed. Reload settings to confirm the persisted values.' }, { status: 500 })
+  }
 }

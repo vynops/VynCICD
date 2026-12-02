@@ -14,6 +14,7 @@ function isRunnerPath(pathname: string): boolean {
 
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl
+  if (pathname === '/api/health' && request.method === 'GET') return NextResponse.next()
   if (isPublic(pathname)) return NextResponse.next()
 
   // Allow runner agent and webhook calls through (they use x-runner-token header)

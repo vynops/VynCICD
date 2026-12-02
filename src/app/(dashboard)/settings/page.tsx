@@ -3,7 +3,7 @@
 import { Suspense, useState, useEffect, useRef } from 'react'
 import { useSearchParams } from 'next/navigation'
 import useSWR from 'swr'
-import { Save, Loader2, Server, Shield, Bell, Bot, BarChart2, Settings2, Activity, Eye, EyeOff, CheckCircle2, XCircle, Wifi } from 'lucide-react'
+import { Save, Loader2, Server, Shield, Bell, Bot, BarChart2, Settings2, History, Eye, EyeOff, CheckCircle2, XCircle, Wifi } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import type { AppSettings } from '@/lib/settings-store'
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts'
@@ -11,6 +11,8 @@ import Link from 'next/link'
 import { fetchJson } from '@/lib/fetch-json'
 import { CONFIGURED_MASK, SECRET_SETTING_FIELDS } from '@/lib/settings-fields'
 import type { CopilotUsageSummary } from '@/lib/copilot-usage'
+import UpdaterPanel from '@/components/settings/UpdaterPanel'
+import HistoryLogPanel from '@/components/settings/HistoryLogPanel'
 
 const TABS = [
   { id: 'k8s',        label: 'Kubernetes',      icon: Server },
@@ -19,8 +21,12 @@ const TABS = [
   { id: 'alerts',     label: 'Notifications',   icon: Bell },
   { id: 'ai',         label: 'AI Copilot',      icon: Bot },
   { id: 'dora',       label: 'DORA Targets',    icon: BarChart2 },
-  { id: 'usage',      label: 'Token Usage',     icon: Activity },
+  { id: 'history',    label: 'Audit Log',       icon: History },
+  { id: 'about',      label: 'About',           icon: Shield },
 ]
+
+// Token usage moved into the AI Copilot tab; keep old ?tab=usage links working.
+const resolveTab = (id: string | null) => (id === 'usage' ? 'ai' : TABS.find(item => item.id === id)?.id)
 
 const AI_PROVIDERS = [
   {
@@ -138,9 +144,9 @@ function SettingsContent() {
   const requestedTab = useSearchParams().get('tab')
   const { data: rawSettings, error: settingsError, mutate } = useSWR<AppSettings>('/api/settings', fetchJson)
   const { data: usageData, error: usageError, isLoading: usageLoading } = useSWR<CopilotUsageSummary>('/api/copilot/usage', fetchJson, { refreshInterval: 30000 })
-  const { data: account } = useSWR<{ role: string }>('/api/auth/me', fetchJson)
+  const { data: account } = useSWR<{ role: string; superAdmin: boolean }>('/api/auth/me', fetchJson)
   const isAdmin = account?.role === 'admin'
-  const [tab, setTab] = useState(() => TABS.find(item => item.id === requestedTab)?.id ?? 'k8s')
+  const [tab, setTab] = useState(() => resolveTab(requestedTab) ?? 'k8s')
   const [form, setForm] = useState<Partial<AppSettings>>({})
   const [saved, setSaved]   = useState(false)
   const [saving, setSaving] = useState(false)
@@ -150,7 +156,8 @@ function SettingsContent() {
   const formRevision = useRef(0)
 
   useEffect(() => {
-    if (requestedTab && TABS.some(item => item.id === requestedTab)) setTab(requestedTab)
+    const resolved = resolveTab(requestedTab)
+    if (resolved) setTab(resolved)
   }, [requestedTab])
 
   useEffect(() => {
@@ -283,7 +290,9 @@ function SettingsContent() {
         })}
       </div>
 
-      <fieldset disabled={!isAdmin || saving} className="bg-[#0d1117] border border-slate-800/60 rounded-xl p-5 space-y-5">
+      {tab === 'about' && <UpdaterPanel isAdmin={isAdmin} isSuperAdmin={account?.superAdmin === true} />}
+      {tab === 'history' && <HistoryLogPanel isAdmin={isAdmin} />}
+      <fieldset hidden={tab === 'about' || tab === 'history'} disabled={!isAdmin || saving} className="bg-[#0d1117] border border-slate-800/60 rounded-xl p-5 space-y-5">
 
         {/* ── Kubernetes ── */}
         {tab === 'k8s' && (
@@ -443,7 +452,7 @@ function SettingsContent() {
             <h3 className="text-sm font-semibold text-white">AI Copilot</h3>
             <div className="flex flex-wrap gap-4 text-xs text-emerald-400">
               <Link href="/copilot" className="hover:underline">Open AI Copilot</Link>
-              <button type="button" onClick={() => setTab('usage')} className="hover:underline">View token usage by model</button>
+              <a href="#token-usage" className="hover:underline">View token usage by model</a>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <Field label="AI Provider" source="settings.json">
@@ -515,10 +524,11 @@ function SettingsContent() {
           </>
         )}
 
-        {/* ── Token Usage ── */}
-        {tab === 'usage' && usageError && <p role="alert" className="text-sm text-red-400">Unable to load token usage. Refresh to retry.</p>}
-        {tab === 'usage' && usageLoading && <p role="status" className="text-sm text-slate-400">Loading token usage...</p>}
-        {tab === 'usage' && usageData && (
+        {/* ── Token Usage (part of AI Copilot tab) ── */}
+        {tab === 'ai' && <div id="token-usage" className="scroll-mt-4 border-t border-slate-800 pt-5" />}
+        {tab === 'ai' && usageError && <p role="alert" className="text-sm text-red-400">Unable to load token usage. Refresh to retry.</p>}
+        {tab === 'ai' && usageLoading && <p role="status" className="text-sm text-slate-400">Loading token usage...</p>}
+        {tab === 'ai' && usageData && (
           <>
             <h3 className="text-sm font-semibold text-white">AI Token Utilisation</h3>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-5">
@@ -586,7 +596,7 @@ function SettingsContent() {
       </fieldset>
 
       {/* Save button */}
-      {tab !== 'usage' && (
+      {tab !== 'history' && tab !== 'about' && (
         <div className="flex justify-end">
           <button onClick={save} disabled={saving || !isAdmin || !dirty}
             className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-white font-bold text-sm disabled:opacity-50 transition-colors">

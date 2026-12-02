@@ -1,27 +1,50 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireRole } from '@/lib/auth'
-import { loadPipelines, savePipelines } from '@/lib/data-store'
+import { loadPipelines, savePipelines, type Pipeline } from '@/lib/data-store'
+import { recordAuditBestEffort } from '@/lib/audit-store'
 
 export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const auth = await requireRole(req, 'editor')
-  if (auth instanceof NextResponse) return auth
+  if (auth instanceof NextResponse) {
+    recordAuditBestEffort('anonymous', 'pipeline.update', 'denied', `http=${auth.status}`, req)
+    return auth
+  }
   const { id } = await params
-  const body = await req.json()
+  let body: Partial<Pipeline>
+  try { body = await req.json() } catch {
+    recordAuditBestEffort(auth.id, 'pipeline.update', 'failed', `pipeline=${id};reason=invalid_json`, req)
+    return NextResponse.json({ error: 'Invalid pipeline JSON.' }, { status: 400 })
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    recordAuditBestEffort(auth.id, 'pipeline.update', 'failed', `pipeline=${id};reason=invalid_body`, req)
+    return NextResponse.json({ error: 'Invalid pipeline details.' }, { status: 400 })
+  }
   const pipelines = loadPipelines()
   const idx = pipelines.findIndex(p => p.id === id)
-  if (idx === -1) return NextResponse.json({ error: 'Not found' }, { status: 404 })
+  if (idx === -1) {
+    recordAuditBestEffort(auth.id, 'pipeline.update', 'failed', `pipeline=${id};reason=not_found`, req)
+    return NextResponse.json({ error: 'Not found' }, { status: 404 })
+  }
   pipelines[idx] = { ...pipelines[idx], ...body, updatedAt: new Date().toISOString() }
   savePipelines(pipelines)
+  recordAuditBestEffort(auth.id, 'pipeline.update', 'succeeded', `pipeline=${id};fields=${Object.keys(body).sort().join(',')}`, req)
   return NextResponse.json(pipelines[idx])
 }
 
 export async function DELETE(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const auth = await requireRole(req, 'admin')
-  if (auth instanceof NextResponse) return auth
+  if (auth instanceof NextResponse) {
+    recordAuditBestEffort('anonymous', 'pipeline.delete', 'denied', `http=${auth.status}`, req)
+    return auth
+  }
   const { id } = await params
   const pipelines = loadPipelines()
   const idx = pipelines.findIndex(p => p.id === id)
-  if (idx === -1) return NextResponse.json({ error: 'Not found' }, { status: 404 })
+  if (idx === -1) {
+    recordAuditBestEffort(auth.id, 'pipeline.delete', 'failed', `pipeline=${id};reason=not_found`, req)
+    return NextResponse.json({ error: 'Not found' }, { status: 404 })
+  }
   savePipelines(pipelines.filter(p => p.id !== id))
+  recordAuditBestEffort(auth.id, 'pipeline.delete', 'succeeded', `pipeline=${id}`, req)
   return new NextResponse(null, { status: 204 })
 }

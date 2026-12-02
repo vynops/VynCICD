@@ -54,7 +54,7 @@ export async function POST(req: NextRequest) {
   const repository = payload.repository as Record<string, unknown> | undefined
   const fullName = (repository?.full_name as string) ?? ''
 
-  const created = processWebhookPush({ fullName, branch, commit, commitMessage, author, authorEmail, provider: 'bitbucket' })
+  const created = processWebhookPush({ fullName, branch, commit, commitMessage, author, authorEmail, provider: 'bitbucket' }, req)
 
   if (created.length === 0)
     return NextResponse.json({ ok: true, message: 'no matching pipelines', fullName, branch })

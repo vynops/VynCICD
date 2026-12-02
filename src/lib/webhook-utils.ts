@@ -8,6 +8,7 @@ import {
   type StageRun,
 } from '@/lib/data-store'
 import { getSettings } from '@/lib/settings-store'
+import { recordAuditBestEffort } from '@/lib/audit-store'
 
 export interface PushPayload {
   fullName: string
@@ -20,7 +21,7 @@ export interface PushPayload {
 }
 
 /** Find matching repo + pipelines, create run records. Returns run IDs created. */
-export function processWebhookPush(payload: PushPayload): string[] {
+export function processWebhookPush(payload: PushPayload, req?: Request): string[] {
   const { fullName, branch, commit, commitMessage, author, authorEmail, provider } = payload
 
   const repos = loadRepos()
@@ -86,6 +87,8 @@ export function processWebhookPush(payload: PushPayload): string[] {
     }
 
     created.push(run.id)
+    recordAuditBestEffort(`webhook:${provider}`, 'pipeline.run.trigger', 'succeeded',
+      `pipeline=${pipeline.id};run=${run.id};branch=${branch};      commit=${commit.slice(0, 8)}`, req)
     console.log(`[webhook:${provider}] pipeline=${pipeline.name} run=${run.id} branch=${branch} commit=${commit.slice(0, 8)}`)
   }
 

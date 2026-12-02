@@ -16,6 +16,7 @@ export interface User {
   lastLogin?: string
   mustChangePassword: boolean
   sessionVersion: number
+  superAdmin?: boolean
 }
 
 const DATA_DIR = path.join(process.cwd(), 'data')
@@ -70,6 +71,15 @@ export function findUserById(id: string): User | null {
   return readUsers().find(u => u.id === id) ?? null
 }
 
+export function isSuperAdmin(user: User | null | undefined): boolean {
+  return Boolean(user && user.superAdmin === true && user.role === 'admin' && user.active)
+}
+
+export function isDesignatedSuperAdmin(id: string): boolean {
+  const designated = readUsers().filter(user => user.superAdmin === true)
+  return designated.length === 1 && designated[0].id === id && isSuperAdmin(designated[0])
+}
+
 export function createUser(data: { email: string; name: string; role: UserRole; password: string }): User {
   const users = readUsers()
   if (users.find(u => u.email.toLowerCase() === data.email.toLowerCase())) throw new Error('Email already exists')
@@ -95,6 +105,10 @@ export function updateUser(id: string, updates: Partial<Pick<User, 'name' | 'rol
   const users = readUsers()
   const idx = users.findIndex(u => u.id === id)
   if (idx === -1) throw new Error('User not found')
+  if (users[idx].superAdmin === true) {
+    if (updates.role && updates.role !== 'admin') throw new Error('The super-admin must remain an admin')
+    if (updates.active === false) throw new Error('The super-admin cannot be deactivated')
+  }
   if (updates.name) users[idx].name = updates.name
   if (updates.role) users[idx].role = updates.role
   if (updates.active !== undefined) {
@@ -143,6 +157,7 @@ export function deleteUser(id: string): void {
   const users = readUsers()
   const user = users.find(u => u.id === id)
   if (!user) throw new Error('User not found')
+  if (user.superAdmin === true) throw new Error('The super-admin cannot be deleted')
   const admins = users.filter(u => u.role === 'admin')
   if (user.role === 'admin' && admins.length <= 1) throw new Error('Cannot delete the last admin')
   writeUsers(users.filter(u => u.id !== id))
@@ -166,6 +181,7 @@ export function seedDefaultAdmin(): void {
     active: true,
     mustChangePassword: true,
     sessionVersion: 0,
+    superAdmin: true,
   }
   writeUsers([admin])
 }
