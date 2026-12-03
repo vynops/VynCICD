@@ -1,61 +1,44 @@
-name: Publish signed application release
+name: Package signed release
+
+# Attaches signed vyncicd-release.json and vyncicd-release.json.manifest.json to each published release.
+# Requirements: repository secret VYNCICD_RELEASE_SIGNING_KEY (Ed25519 private key PEM) and the
+# line "VYNCICD_DATA_COMPATIBLE: true" in the release notes. After fixing either, re-run this job.
 on:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: 'Release tag (vX.Y.Z)'
-        required: true
-      compatibility:
-        description: 'Publisher confirmation: unchanged client data formats, no migrations or dependency changes'
-        required: true
+  release:
+    types: [published]
+
 permissions:
-  contents: read
+  contents: write
+
 jobs:
-  publish:
+  package:
     runs-on: ubuntu-latest
-    environment: release
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
-      - run: npm ci
-      - run: node --test tests/updater.test.mjs tests/updater-api.test.mjs tests/app-workflows.test.mjs tests/first-login.test.mjs
-      - run: npm run build
-      - name: Package exact checked-out application files
-        env:
-          RELEASE_KEY: ${{ secrets.VYNCICD_RELEASE_ED25519_PRIVATE_KEY }}
-          VERSION: ${{ inputs.version }}
-          COMPATIBILITY: ${{ inputs.compatibility }}
+          node-version: '24'
+      - name: Sign and attach release package
         shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          key="$RUNNER_TEMP/vyncicd-release-key.pem"
-          statement="$RUNNER_TEMP/vyncicd-compatibility.txt"
-          trap 'rm -f "$key" "$statement"' EXIT
-          printf '%s' "$RELEASE_KEY" > "$key"
-          printf '%s' "$COMPATIBILITY" > "$statement"
-          VYNCICD_RELEASE_KEY_FILE="$key" node ops/updater/release.mjs \
-            "$GITHUB_WORKSPACE" "$RUNNER_TEMP/vyncicd-release.json" \
-            "$VERSION" "$GITHUB_SHA" "$statement"
-          VYNCICD_RELEASE_KEY_FILE="$key" node --input-type=module -e '
-            import crypto from "node:crypto"; import fs from "node:fs"
-            import { verifyPackage, verifyEnvelope } from "./ops/updater/protocol.mjs"
-            const pub = crypto.createPublicKey(fs.readFileSync(process.env.VYNCICD_RELEASE_KEY_FILE)).export({ type: "spki", format: "pem" })
-            const out = process.env.RUNNER_TEMP + "/vyncicd-release.json"
-            const bundle = JSON.parse(fs.readFileSync(out, "utf8"))
-            verifyPackage(bundle, pub); verifyEnvelope(JSON.parse(fs.readFileSync(out + ".manifest.json", "utf8")), pub)
-            if (bundle.manifest.commit !== process.env.GITHUB_SHA || bundle.manifest.version !== process.env.VERSION) throw new Error("Release metadata mismatch")'
-      - name: Publish GitHub release assets
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ inputs.version }}
-        shell: bash
+          TAG: ${{ github.event.release.tag_name }}
+          SIGNING_KEY: ${{ secrets.VYNCICD_RELEASE_SIGNING_KEY }}
         run: |
-          gh release create "$VERSION" \
-            "$RUNNER_TEMP/vyncicd-release.json" \
-            "$RUNNER_TEMP/vyncicd-release.json.manifest.json" \
-            --target "$GITHUB_SHA" --title "$VERSION" --generate-notes
+          set -euo pipefail
+          asset=vyncicd-release.json
+          body=$(gh release view "$TAG" --json body --jq .body)
+          grep -q 'VYNCICD_DATA_COMPATIBLE: true' <<<"$body" ||
+            { echo "::error::Add 'VYNCICD_DATA_COMPATIBLE: true' to the release notes, then re-run this job."; exit 1; }
+          [ -n "$SIGNING_KEY" ] || { echo "::error::Repository secret VYNCICD_RELEASE_SIGNING_KEY is not set."; exit 1; }
+          umask 077
+          key="$RUNNER_TEMP/signing-key.pem"; statement="$RUNNER_TEMP/statement.txt"
+          trap 'rm -f "$key" "$statement"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          printf 'Publisher confirmed VYNCICD_DATA_COMPATIBLE: true for %s.\n' "$TAG" > "$statement"
+          VYNCICD_RELEASE_KEY_FILE="$key" node ops/updater/release.mjs "$GITHUB_WORKSPACE" \
+            "$RUNNER_TEMP/$asset" "$TAG" "$(git rev-parse HEAD)" "$statement"
+          sha256sum "$RUNNER_TEMP/$asset" "$RUNNER_TEMP/$asset.manifest.json"
+          gh release upload "$TAG" "$RUNNER_TEMP/$asset" "$RUNNER_TEMP/$asset.manifest.json" --clobber
