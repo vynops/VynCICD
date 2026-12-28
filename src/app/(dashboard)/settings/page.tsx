@@ -333,21 +333,10 @@ function SettingsContent() {
         {/* ── Pipeline ── */}
         {tab === 'pipeline' && (
           <>
-            <h3 className="text-sm font-semibold text-white">Build Defaults</h3>
             <div className="border-b border-slate-800 pb-5 space-y-3">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-semibold text-white">Jenkins</h3>
                 <TestConnBtn id="jenkins" endpoint="/api/settings/test-jenkins" body={{}} label="Test connection" />
-              </div>
-              <div className="border-t border-slate-800 pt-5 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-semibold text-white">Argo CD</h3>
-                  <TestConnBtn id="argocd" endpoint="/api/settings/test-argocd" body={{}} label="Test connection" />
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <Field label="Argo CD URL" source="settings.json"><Input value={form.argoCdUrl ?? ''} onChange={v => update('argoCdUrl', v)} placeholder="https://argocd.example.internal" /></Field>
-                  <Field label="Argo CD API Token" source="settings.json"><RevealInput value={form.argoCdToken ?? ''} onChange={v => update('argoCdToken', v)} placeholder="••••••••" /></Field>
-                </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <Field label="Jenkins URL" source="settings.json"><Input value={form.jenkinsUrl ?? ''} onChange={v => update('jenkinsUrl', v)} placeholder="https://jenkins.example.com" /></Field>
@@ -355,6 +344,17 @@ function SettingsContent() {
                 <Field label="Jenkins API Token" source="settings.json"><RevealInput value={form.jenkinsApiToken ?? ''} onChange={v => update('jenkinsApiToken', v)} placeholder="••••••••" /></Field>
               </div>
             </div>
+            <div className="border-b border-slate-800 pb-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-semibold text-white">Argo CD</h3>
+                <TestConnBtn id="argocd" endpoint="/api/settings/test-argocd" body={{}} label="Test connection" />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <Field label="Argo CD URL" source="settings.json"><Input value={form.argoCdUrl ?? ''} onChange={v => update('argoCdUrl', v)} placeholder="https://argocd.example.internal" /></Field>
+                <Field label="Argo CD API Token" source="settings.json"><RevealInput value={form.argoCdToken ?? ''} onChange={v => update('argoCdToken', v)} placeholder="••••••••" /></Field>
+              </div>
+            </div>
+            <h3 className="text-sm font-semibold text-white">Build Defaults</h3>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <Field label="Default Retry Count">
                 <NumberInput value={form.defaultRetryCount ?? 2} onChange={v => update('defaultRetryCount', v)} min={0} max={5} />
