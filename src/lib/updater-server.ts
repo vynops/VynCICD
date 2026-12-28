@@ -7,7 +7,7 @@ export function updaterStatus() {
   if (!process.env.VYNCICD_UPDATER_CONFIG) {
     return {
       enabled: false, installed: null,
-      baselineError: 'Unknown installed version: updater trust and signed baseline have not been configured.',
+      baselineError: 'Signed installation is not configured on this server (VYNCICD_UPDATER_CONFIG is not set). Version information above is read from GitHub; upgrade manually.',
       check: null, verification: null, job: null, worker: 'unknown/offline', audit: [],
     }
   }

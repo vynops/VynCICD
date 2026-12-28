@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireRole } from '@/lib/auth'
-import { loadPipelines, savePipelines, loadRepos, addRun, updateRun, type StageRun } from '@/lib/data-store'
+import { loadPipelines, savePipelines, loadRepos } from '@/lib/data-store'
 import { getSettings } from '@/lib/settings-store'
-import { triggerJenkinsJob } from '@/lib/jenkins'
-import { syncArgoApplication } from '@/lib/argocd'
+import { startPipelineRun } from '@/lib/pipeline-dispatch'
 import { recordAuditBestEffort } from '@/lib/audit-store'
 
 export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -35,25 +34,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   const settings = getSettings()
   const now = new Date().toISOString()
 
-  const stageRuns: StageRun[] = pipeline.stages.map(s => ({
-    name: s.name,
-    type: s.type,
-    run: s.run,
-    image: s.image,
-    manifest: s.manifest,
-    environment: s.environment,
-    clusterName: s.clusterName,
-    timeoutMinutes: s.timeoutMinutes ?? settings.defaultTimeoutMinutes,
-    retryCount: s.retryCount ?? settings.defaultRetryCount,
-    allowFailure: s.allowFailure,
-    status: 'pending',
-    logs: [],
-    retries: 0,
-  }))
-
-  const run = addRun({
-    pipelineId: pipeline.id,
-    pipelineName: pipeline.name,
+  const run = await startPipelineRun(pipeline, {
     repoFullName: repo?.fullName ?? pipeline.repoFullName,
     branch: pipeline.branch === '**' ? 'main' : pipeline.branch,
     commit: 'manual',
@@ -61,53 +42,17 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     author: auth.name,
     authorEmail: auth.email,
     trigger: 'manual',
-    status: 'pending',
     cloneUrl: repo?.cloneUrl,
     provider: repo?.provider,
-    stages: stageRuns,
-    startedAt: now,
-    executionMode: pipeline.executionMode ?? 'native',
-    ...(pipeline.executionMode === 'argocd' ? { argoCdApplication: pipeline.argoCdApplication } : {}),
-  })
-
-  if (pipeline.executionMode === 'argocd') {
-    updateRun(run.id, {
-      argoCdApplication: pipeline.argoCdApplication,
-      argoCdUrl: settings.argoCdUrl,
-    })
-  }
-
-  if (pipeline.executionMode === 'jenkinsfile') {
-    try {
-      const { queueUrl } = await triggerJenkinsJob(pipeline.jenkinsJob!, pipeline.jenkinsParameters ?? {})
-      updateRun(run.id, { jenkinsQueueUrl: queueUrl })
-    } catch (error) {
-      updateRun(run.id, { status: 'failed', error: error instanceof Error ? error.message : 'Jenkins trigger failed.' })
-    }
-  }
-
-  if (pipeline.executionMode === 'argocd') {
-    try {
-      await syncArgoApplication(pipeline.argoCdApplication!, pipeline.argoCdProject)
-      updateRun(run.id, {
-        status: 'running',
-        argoCdApplication: pipeline.argoCdApplication,
-        argoCdUrl: settings.argoCdUrl,
-      })
-    } catch (error) {
-      updateRun(run.id, { status: 'failed', error: error instanceof Error ? error.message : 'Argo CD sync failed.' })
-    }
-  }
-
-  const savedRun = updateRun(run.id, {}) ?? run
-  pipelines[idx] = { ...pipeline, lastRunId: run.id, lastRunStatus: savedRun.status, lastRunAt: now, updatedAt: now }
+  }, settings)
+  pipelines[idx] = { ...pipeline, lastRunId: run.id, lastRunStatus: run.status, lastRunAt: now, updatedAt: now }
   savePipelines(pipelines)
-  recordAuditBestEffort(auth.id, 'pipeline.run.trigger', savedRun.status === 'failed' ? 'failed' : 'succeeded',
-    `pipeline=${pipeline.id};run=${run.id};mode=${pipeline.executionMode ?? 'native'};status=${savedRun.status}`, req)
+  recordAuditBestEffort(auth.id, 'pipeline.run.trigger', run.status === 'failed' ? 'failed' : 'succeeded',
+    `pipeline=${pipeline.id};run=${run.id};mode=${pipeline.executionMode ?? 'native'};status=${run.status}`, req)
 
   console.log(`[manual-trigger] pipeline=${pipeline.name} run=${run.id}`)
-  if (savedRun.status === 'failed') {
-    return NextResponse.json({ ok: false, runId: run.id, error: savedRun.error ?? 'Pipeline execution could not be started.' }, { status: 502 })
+  if (run.status === 'failed') {
+    return NextResponse.json({ ok: false, runId: run.id, error: run.error ?? 'Pipeline execution could not be started.' }, { status: 502 })
   }
   return NextResponse.json({ ok: true, runId: run.id }, { status: 201 })
 }

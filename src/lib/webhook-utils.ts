@@ -2,13 +2,12 @@ import {
   loadPipelines,
   loadRepos,
   saveRepos,
-  addRun,
   savePipelines,
   type GitProvider,
-  type StageRun,
 } from '@/lib/data-store'
 import { getSettings } from '@/lib/settings-store'
 import { recordAuditBestEffort } from '@/lib/audit-store'
+import { startPipelineRun } from '@/lib/pipeline-dispatch'
 
 export interface PushPayload {
   fullName: string
@@ -20,8 +19,8 @@ export interface PushPayload {
   provider: GitProvider
 }
 
-/** Find matching repo + pipelines, create run records. Returns run IDs created. */
-export function processWebhookPush(payload: PushPayload, req?: Request): string[] {
+/** Find matching repo + pipelines, create and dispatch runs. Returns run IDs created. */
+export async function processWebhookPush(payload: PushPayload, req?: Request): Promise<string[]> {
   const { fullName, branch, commit, commitMessage, author, authorEmail, provider } = payload
 
   const repos = loadRepos()
@@ -45,25 +44,13 @@ export function processWebhookPush(payload: PushPayload, req?: Request): string[
   const settings = getSettings()
 
   for (const pipeline of triggered) {
-    const stageRuns: StageRun[] = pipeline.stages.map(s => ({
-      name: s.name,
-      type: s.type,
-      run: s.run,
-      image: s.image,
-      manifest: s.manifest,
-      environment: s.environment,
-      clusterName: s.clusterName,
-      timeoutMinutes: s.timeoutMinutes ?? settings.defaultTimeoutMinutes,
-      retryCount: s.retryCount ?? settings.defaultRetryCount,
-      allowFailure: s.allowFailure,
-      status: 'pending',
-      logs: [],
-      retries: 0,
-    }))
+    if (pipeline.executionMode === 'argocd' && !pipeline.argoCdApplication?.trim()) {
+      recordAuditBestEffort(`webhook:${provider}`, 'pipeline.run.trigger', 'failed',
+        `pipeline=${pipeline.id};reason=argocd_application_missing`, req)
+      continue
+    }
 
-    const run = addRun({
-      pipelineId: pipeline.id,
-      pipelineName: pipeline.name,
+    const run = await startPipelineRun(pipeline, {
       repoFullName: fullName,
       branch,
       commit: commit.slice(0, 8),
@@ -71,25 +58,23 @@ export function processWebhookPush(payload: PushPayload, req?: Request): string[
       author,
       authorEmail,
       trigger: 'push',
-      status: 'pending',
       cloneUrl,
       provider,
-      stages: stageRuns,
-      startedAt: now,
-    })
+    }, settings)
 
     const idx = pipelines.findIndex(p => p.id === pipeline.id)
     if (idx !== -1) {
       pipelines[idx].lastRunId = run.id
-      pipelines[idx].lastRunStatus = 'pending'
+      pipelines[idx].lastRunStatus = run.status
       pipelines[idx].lastRunAt = now
       pipelines[idx].updatedAt = now
     }
 
     created.push(run.id)
-    recordAuditBestEffort(`webhook:${provider}`, 'pipeline.run.trigger', 'succeeded',
-      `pipeline=${pipeline.id};run=${run.id};branch=${branch};      commit=${commit.slice(0, 8)}`, req)
-    console.log(`[webhook:${provider}] pipeline=${pipeline.name} run=${run.id} branch=${branch} commit=${commit.slice(0, 8)}`)
+    const mode = pipeline.executionMode ?? 'native'
+    recordAuditBestEffort(`webhook:${provider}`, 'pipeline.run.trigger', run.status === 'failed' ? 'failed' : 'succeeded',
+      `pipeline=${pipeline.id};run=${run.id};mode=${mode};branch=${branch};commit=${commit.slice(0, 8)};status=${run.status}`, req)
+    console.log(`[webhook:${provider}] pipeline=${pipeline.name} run=${run.id} mode=${mode} branch=${branch} commit=${commit.slice(0, 8)}`)
   }
 
   savePipelines(pipelines)

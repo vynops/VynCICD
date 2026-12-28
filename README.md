@@ -24,6 +24,25 @@
 
 ## Overview
 
+Client-approved application updates are available under
+**Settings → About**; authentication, account, pipeline, deployment, settings
+and updater events are searchable in the admin-only **Settings → Audit Log**.
+Each event shows the actor's name and email (resolved from the user ID) and the
+client IP address. The IP is taken from `X-Real-IP`, then the rightmost
+`X-Forwarded-For` entry, so the reverse proxy must overwrite `X-Real-IP` with
+`$remote_addr`; if the app is reachable without that proxy, clients can spoof it.
+Installation stays disabled until separate operator/client approval. See
+[updater setup, trust, testing and recovery](ops/updater/README.md).
+
+**Settings → About → Version** shows every signed-in user the installed build
+and the latest GitHub release of `vynops/VynCICD`, with no updater setup. The
+installed commit is stamped from Git (`git describe --tags`) when
+`npm run build` runs, so build from a Git checkout with tags fetched. The page
+reports up to date, update available (with changed files), newer than the
+release, or unknown. Results are cached for 10 minutes; admins can use **Check
+GitHub now**. If the server is rate-limited, set `VYNCICD_GITHUB_TOKEN` to a
+read-only GitHub token.
+
 VynCICD is a **self-hosted CI/CD control plane** for native pipelines, Jenkinsfile
 execution, Kubernetes delivery, security scanning, notifications, AI triage, and
 DORA metrics.
@@ -75,19 +94,20 @@ VynCICD is the control plane and dashboard. The selected execution engine owns t
 11. [Native Pipelines](#native-pipelines)
 12. [Jenkins CI](#jenkins-ci)
 13. [Jenkins Kubernetes CD](#jenkins-kubernetes-cd)
-14. [Argo CD GitOps Lab Setup](#argo-cd-gitops-lab-setup)
-15. [Kubernetes And k3d](#kubernetes-and-k3d)
-16. [Container Registry](#container-registry)
-17. [Resource Limits](#resource-limits)
-18. [Dashboard Workflows](#dashboard-workflows)
-19. [Settings Guide](#settings-guide)
-20. [Security And Secrets](#security-and-secrets)
-21. [Troubleshooting](#troubleshooting)
-22. [Checklists](#checklists)
-23. [Repository Reference](#repository-reference)
-24. [Final Mental Model](#final-mental-model)
-25. [Part of the VynOps Suite](#part-of-the-vynops-suite)
-26. [License](#license)
+14. [Gitea](#gitea)
+15. [Argo CD GitOps Lab Setup](#argo-cd-gitops-lab-setup)
+16. [Kubernetes And k3d](#kubernetes-and-k3d)
+17. [Container Registry](#container-registry)
+18. [Resource Limits](#resource-limits)
+19. [Dashboard Workflows](#dashboard-workflows)
+20. [Settings Guide](#settings-guide)
+21. [Security And Secrets](#security-and-secrets)
+22. [Troubleshooting](#troubleshooting)
+23. [Checklists](#checklists)
+24. [Repository Reference](#repository-reference)
+25. [Final Mental Model](#final-mental-model)
+26. [Part of the VynOps Suite](#part-of-the-vynops-suite)
+27. [License](#license)
 
 ---
 
@@ -97,32 +117,41 @@ VynCICD is the control plane and dashboard. The selected execution engine owns t
 
 - Connects Gitea, GitHub, GitLab, and Bitbucket repositories.
 - Runs native stages: `run`, `test`, `build`, `scan`, `deploy`, and `notify`.
+- Builds images and pushes them to a Docker registry for Kubernetes to pull.
 - Triggers and tracks Jenkinsfile jobs.
+- Triggers Argo CD application syncs and tracks sync and health status.
 - Tracks Kubernetes deployments and rollbacks.
 - Runs Trivy image scans, secret scans, and SBOM generation.
 - Sends Slack, Microsoft Teams, custom webhook, and email notifications.
 - Provides AI Copilot with configurable providers.
 - Manages incidents, on-call, routing, escalation, and SLAs.
 - Calculates deployment frequency, lead time, MTTR, and change failure rate.
-- Provides `admin`, `editor`, and `viewer` team roles.
+- Provides `admin`, `editor`, and `viewer` team roles, with one designated
+  super-admin for application update verification and approval.
 
-### Native versus Jenkinsfile mode
+### Native, Jenkinsfile, and Argo CD modes
 
 Choose **Native VynCICD stages** when VynCICD should execute the complete run.
 
 Choose **Jenkinsfile via Jenkins** when Jenkins should execute the complete run. VynCICD triggers the Jenkins job and displays its result; it does not interpret Jenkins Groovy.
 
-| Concern | Native mode | Jenkinsfile mode |
-|---|---|---|
-| Pipeline definition | VynCICD UI stages | Jenkinsfile or Jenkins job |
-| Execution engine | VynCICD runner | Jenkins |
-| Build/test/scan commands | VynCICD runner | Jenkins agent |
-| Kubernetes deployment | VynCICD runner | Jenkins agent and `kubectl` |
-| Run visibility | VynCICD | VynCICD plus Jenkins link |
-| Retry/timeout owner | VynCICD | Jenkins |
-| Credentials used during work | VynCICD runner | Jenkins Credentials |
+Choose **Argo CD GitOps deployment** when the desired Kubernetes state lives in
+a Git repository. VynCICD asks Argo CD to sync an application and polls until
+it is `Synced` and `Healthy`; Argo CD applies the manifests.
 
-Do not configure both engines to execute the same pipeline. Pick one owner.
+| Concern | Native mode | Jenkinsfile mode | Argo CD mode |
+|---|---|---|---|
+| Pipeline definition | VynCICD UI stages | Jenkinsfile or Jenkins job | Argo CD Application + GitOps repo |
+| Execution engine | VynCICD runner | Jenkins | Argo CD controller |
+| Build/test/scan commands | VynCICD runner | Jenkins agent | Not performed (deploy only) |
+| Kubernetes deployment | VynCICD runner | Jenkins agent and `kubectl` | Argo CD sync from Git |
+| Run visibility | VynCICD | VynCICD plus Jenkins link | VynCICD plus Argo sync/health |
+| Retry/timeout owner | VynCICD | Jenkins | Argo CD |
+| Credentials used during work | VynCICD runner | Jenkins Credentials | Argo CD repository/cluster secrets |
+| Started by | Play or Git push webhook | Play or Git push webhook | Play or Git push webhook |
+
+Do not configure more than one engine to execute the same pipeline. Pick one
+owner per pipeline.
 
 ---
 
@@ -141,6 +170,11 @@ Existing accounts keep their passwords. Legacy default administrators still usin
 this update; completing the password change invalidates earlier sessions.
 Runner requests must supply a nonempty configured `RUNNER_SECRET` (or
 `VYNCICD_SECRET`); an arbitrary runner header cannot bypass the password-change gate.
+
+On a fresh installation the bootstrap admin is also the designated super-admin.
+Existing installations require an operator to designate an active admin; see
+the [updater setup](ops/updater/README.md#initial-operator-setup-requires-separate-approval).
+Only that account can verify and approve application updates.
 
 Run the isolated first-login regression checks with `node --test tests/first-login.test.mjs`.
 They use synthetic temporary storage and do not access application data or integrations.
@@ -174,10 +208,11 @@ cd <APP_DIRECTORY>
 
 ### `labcicd`
 
-Owns the Jenkins test environment:
+Owns the Jenkins test environment and the lab Gitea data:
 
 ```text
 <JENKINS_DIRECTORY>
+<LABCICD_HOME>/gitea/data
 ```
 
 Jenkins itself runs inside its container as the image-native `jenkins` user. The host Compose project and Jenkins data remain under `labcicd`.
@@ -198,27 +233,93 @@ Never give Jenkins `cluster-admin` for the test setup.
 ## Architecture
 
 ```text
-User
-  |
-  v
-VynCICD dashboard
-  |\
-  | \-- Native mode --> VynCICD runner --> Docker/Kubernetes
-  |
-  \---- Jenkinsfile mode --> Jenkins --> kubectl/Kubernetes
-                                  |
-                                  \--> Registry and build tools
+Developer --git push--> Gitea (3300) --push webhook--> VynCICD (3050)
+                                                          |
+        +-------------------------------------------------+------------------------------+
+        |                                                 |                              |
+  Native mode                                     Jenkinsfile mode               Argo CD mode
+  VynCICD runner                                  Jenkins (8080)                 Argo CD (127.0.0.1:8081)
+        | docker build/push                               | build/push, kubectl          | reads desired state
+        v                                                 v                              v
+  Registry (5050) <---------------- images --------------+                     Gitea GitOps repo
+        | pull (cicd-registry:5000)                       |                              | sync
+        v                                                 v                              v
+  +----------------------------- k3d-cicd Kubernetes cluster ------------------------------+
 ```
+
+VynCICD is the control plane: it starts work, records runs, and shows status.
+Gitea holds source and GitOps state, the runner or Jenkins builds and deploys,
+the registry stores images, Argo CD reconciles Git to Kubernetes, and k3d runs
+the workloads.
+
+### Integration map
+
+| Component | Role | VynCICD reaches it at | Configure in VynCICD | Verify |
+|---|---|---|---|---|
+| Gitea | Source repositories, push webhooks, GitOps repository | `http://127.0.0.1:3300` | **Repositories -> Add Repository** (Gitea) | Repository **Test**; webhook **Test Delivery** in Gitea |
+| VynCICD runner | Executes native stages | Local process | `.env` (`REGISTRY_URL`, `K8S_REGISTRY_URL`) | Native run logs in **Runs** |
+| Docker Registry | Stores built images | `http://localhost:5050` (host), `cicd-registry:5000` (pods) | **Settings -> Kubernetes -> Container Registry** | Registry **Test connection** |
+| Jenkins | Executes Jenkinsfile pipelines | `http://127.0.0.1:8080` | **Settings -> Pipeline -> Jenkins** | Jenkins **Test connection** |
+| Argo CD | Syncs GitOps applications | `https://127.0.0.1:8081` | **Settings -> Pipeline -> Argo CD** | Argo CD **Test connection** |
+| Kubernetes (k3d-cicd) | Runs deployed workloads | API `https://127.0.0.1:41815` | **Settings -> Kubernetes** | Kubernetes **Test connection** |
+
+VynCICD runs on the same host, so it uses loopback addresses. Public ports and
+SSH tunnels are only for people using a browser.
+
+### End-to-end flows
+
+**Native: push to deploy**
+
+1. Connect the Gitea repository and add its webhook ([Gitea repository and webhook](#gitea-repository-and-webhook)).
+2. Create a native pipeline on that repository and branch with `push` enabled.
+3. Add stages, for example `build` (`docker build -t ${IMAGE} . && docker push ${IMAGE}`),
+   `scan` (`${IMAGE}`), and `deploy` (manifest using `${K8S_IMAGE}`).
+4. Push to Gitea. Gitea calls `/api/webhooks/gitea`; VynCICD creates a run.
+5. The runner builds, pushes to `localhost:5050`, and applies the manifest;
+   k3d pulls `cicd-registry:5000/...`.
+6. Watch **Runs**, **Deployments**, and **Security**.
+
+**Jenkinsfile: Jenkins builds and deploys**
+
+1. Configure Jenkins ([Configure Jenkins in VynCICD](#configure-jenkins-in-vyncicd)).
+2. Create the Jenkins job and its Kubernetes credential ([Jenkins Kubernetes CD](#jenkins-kubernetes-cd)).
+3. Create a **Jenkinsfile via Jenkins** pipeline with the exact job name.
+4. Click **Play**. VynCICD queues the Jenkins build and polls it until it finishes.
+
+**Argo CD: GitOps deploy**
+
+1. Commit manifests to the Gitea GitOps repository (`labadmin/argocd-gitops`).
+2. Configure Argo CD in VynCICD ([VynCICD Argo CD settings](#vyncicd-argo-cd-settings)).
+3. Create an **Argo CD GitOps deployment** pipeline with the application and project.
+4. Click **Play**. VynCICD triggers a sync and polls until `Synced` and `Healthy`.
+
+Git push webhooks start all three modes: native runs are queued for the runner,
+Jenkinsfile pipelines queue their Jenkins job, and Argo CD pipelines request a
+sync. Argo CD pipelines without an application are skipped and audited.
 
 ### Important ports
 
-| Service | Port | Purpose |
-|---|---:|---|
-| VynCICD | `3050` | Dashboard and API |
-| Jenkins | `8080` | Jenkins web/API |
-| Docker Registry | `5050` | Registry API on host |
-| k3d-cicd API | `41815` host / `6443` cluster | Kubernetes API |
-| Gitea | `3300` | Repository web/API |
+| Service | Port | Host binding | Purpose |
+|---|---:|---|---|
+| VynCICD | `3050` | via Nginx `80`/`443` | Dashboard and API |
+| Jenkins | `8080` | `0.0.0.0` | Jenkins web/API |
+| Docker Registry | `5050` | `0.0.0.0` | Registry API on host |
+| k3d-cicd API | `41815` host / `6443` cluster | `0.0.0.0` | Kubernetes API |
+| Gitea web | `3300` | `0.0.0.0` | Repository web/API |
+| Gitea SSH | `10022` | `0.0.0.0` | Git over SSH |
+| Argo CD | `8081` host / `30443` NodePort | `127.0.0.1` only | Argo CD UI and API |
+
+Docker-published ports bypass the host `iptables` `INPUT` chain, so the host
+firewall does not decide whether they are public. Internet reachability is set
+by the cloud network rules (for example, an OCI Security List or NSG). Verify
+from outside the server before assuming a port is reachable:
+
+```powershell
+curl.exe -s -o NUL -m 8 -w "%{http_code}" http://<SERVER_HOST>:8080/login
+```
+
+For a port that is not publicly reachable, use an SSH tunnel or an HTTPS
+virtual host in Nginx. Do not open cloud rules for Argo CD.
 
 ### Application components
 
@@ -444,6 +545,65 @@ pm2 logs vyncicd --lines 200 | grep -i webhook
 
 External providers need a publicly reachable webhook URL. A localhost URL is only suitable for server-side tests.
 
+### Gitea repository and webhook
+
+Create a Gitea access token (**Gitea -> Settings -> Applications -> Generate
+New Token**) with repository read access. In VynCICD, **Repositories -> Add
+Repository -> Gitea**, enter the provider credentials and click **Test**:
+
+```text
+URL:            http://127.0.0.1:3300
+Token:          <gitea-access-token>
+Webhook Secret: <webhook-secret>
+Owner / Name:   <owner> / <repo>
+```
+
+After adding, edit the repository to set **Clone URL**
+(`http://127.0.0.1:3300/<owner>/<repo>.git`) and the default branch. The
+dialog shows a webhook URL built from the browser origin; for Gitea on this
+host, use the address below instead.
+
+In Gitea, open the repository **Settings -> Webhooks -> Add Webhook -> Gitea**:
+
+```text
+Target URL:    http://172.17.0.1:3050/api/webhooks/gitea
+HTTP method:   POST
+Content type:  application/json
+Secret:        <webhook-secret>
+Trigger on:    Push events
+Branch filter: * (VynCICD also filters by pipeline branch)
+```
+
+Gitea runs in Docker, so `127.0.0.1` inside Gitea is the Gitea container, not
+the host. `172.17.0.1` is the host's `docker0` gateway; confirm it with
+`ip -4 addr show docker0`. A public VynCICD URL also works.
+
+Gitea blocks webhooks to private and loopback addresses by default. Allow the
+VynCICD target in `app.ini`, then restart Gitea:
+
+```ini
+[webhook]
+ALLOWED_HOST_LIST = private
+```
+
+How webhook verification and matching work:
+
+- The signature is checked against the Gitea **Webhook Secret** saved in
+  VynCICD (repository form or Settings). If none is saved, `GITEA_WEBHOOK_SECRET`
+  from the environment is used. If both are empty, every request is accepted;
+  always set a secret in production. Changes apply without a restart.
+- Only `push` events start runs; other events return `skipped`.
+- A pipeline runs when it is enabled, has `push` in its triggers, belongs to the
+  repository (`owner/repo`), and its branch is the pushed branch, `*`, or `**`.
+- Push webhooks start native, Jenkinsfile, and Argo CD pipelines. The runner
+  only claims native runs; Jenkins and Argo CD runs are tracked from their
+  engines.
+- A response of `no matching pipelines` means the repository or branch did not
+  match any enabled pipeline.
+
+Use **Test Delivery** on the Gitea webhook page and check the response there
+and in `pm2 logs vyncicd`.
+
 ---
 
 ## Native Pipelines
@@ -524,6 +684,40 @@ Process limit: 256
 ```
 
 Jenkins runs as the image-native `jenkins` user. Do not force `user: "1008:1008"`; that causes `whoami: cannot find name for user ID` errors.
+
+Install from [`ops/jenkins-cd/`](ops/jenkins-cd/). The image adds `kubectl`
+`v1.31.5` (ARM64) to `jenkins/jenkins:lts-jdk21`; Compose applies the limits above,
+stores Jenkins data in `./home`, and joins the external `k3d-cicd` network.
+Create the cluster first so the network exists.
+
+```bash
+# as labcicd, after copying ops/jenkins-cd/* to <JENKINS_DIRECTORY>
+cd <JENKINS_DIRECTORY>
+mkdir -p home
+docker compose build
+docker compose up -d
+docker compose ps
+curl -sI http://127.0.0.1:8080/login | grep -i '^x-jenkins:'
+```
+
+If port `8080` is not reachable from your workstation, tunnel it:
+
+```powershell
+ssh -i "<SSH_KEY_PATH>" -N -L 8080:127.0.0.1:8080 <SSH_USER>@<SERVER_HOST>
+```
+
+Then open `http://localhost:8080`.
+
+Back up `<JENKINS_DIRECTORY>/home`; it contains jobs, credentials, and
+plugins. To upgrade, rebuild and recreate the container; the data directory is
+preserved:
+
+```bash
+cd <JENKINS_DIRECTORY>
+tar -czf ~/jenkins-home-$(date +%F).tgz home
+docker compose build --pull
+docker compose up -d
+```
 
 ### First setup
 
@@ -879,6 +1073,99 @@ Jenkins must not be allowed to edit these controls.
 
 ---
 
+## Gitea
+
+Gitea hosts lab repositories, including the Argo CD GitOps repository.
+
+Reference setup:
+
+```text
+Host account:   labcicd
+Container:      gitea
+Image:          gitea/gitea (pin a version, e.g. gitea/gitea:1.27.0)
+Data directory: <LABCICD_HOME>/gitea/data -> /data
+Web:            http://<SERVER_HOST>:3300  (container port 3000)
+Git SSH:        <SERVER_HOST>:10022        (container port 22)
+Database:       SQLite (/data/gitea.db)
+Networks:       bridge, k3d-cicd
+Restart:        unless-stopped
+```
+
+### Install Gitea
+
+```bash
+# as labcicd (member of the docker group)
+mkdir -p ~/gitea/data
+docker run -d --name gitea \
+  --restart unless-stopped \
+  -p 3300:3000 -p 10022:22 \
+  -e USER_UID=1000 -e USER_GID=1000 \
+  -v ~/gitea/data:/data \
+  gitea/gitea:1.27.0
+
+# Argo CD in k3d reaches Gitea through this network
+docker network connect k3d-cicd gitea
+curl -s http://127.0.0.1:3300/api/v1/version
+```
+
+### First setup
+
+1. Open `http://<SERVER_HOST>:3300` (or tunnel `-L 3300:127.0.0.1:3300`).
+2. In the installer, keep **SQLite3**, and set:
+
+   ```text
+   SSH server domain: <SERVER_HOST>
+   SSH port:          10022
+   HTTP listen port:  3000
+   Base URL:          http://<SERVER_HOST>:3300/
+   ```
+
+3. Create the administrator account in the installer, or afterwards:
+
+   ```bash
+   docker exec -u git gitea gitea admin user create \
+     --admin --username labadmin --email <ADMIN_EMAIL> --random-password
+   ```
+
+4. Create the `labadmin/argocd-gitops` repository (see
+   [Gitea GitOps repository](#gitea-gitops-repository)).
+
+Settings live in `<LABCICD_HOME>/gitea/data/gitea/conf/app.ini`. After the
+installer finishes, `INSTALL_LOCK = true` is set; do not reset it.
+
+### Harden Gitea
+
+A fresh installation allows open self-registration and anonymous browsing.
+On a publicly reachable port, disable both in `app.ini`:
+
+```ini
+[service]
+DISABLE_REGISTRATION = true
+REQUIRE_SIGNIN_VIEW  = true
+```
+
+```bash
+docker restart gitea
+```
+
+If `REQUIRE_SIGNIN_VIEW` is enabled, add Gitea credentials to the Argo CD
+repository secret so Argo can still read the GitOps repository.
+
+### Back up and upgrade Gitea
+
+```bash
+docker exec -u git -w /tmp gitea \
+  gitea dump -c /data/gitea/conf/app.ini --file /tmp/gitea-dump.zip
+docker cp gitea:/tmp/gitea-dump.zip ~/gitea-dump-$(date +%F).zip
+docker exec gitea rm -f /tmp/gitea-dump.zip
+```
+
+To upgrade, back up first, then recreate the container with the new pinned
+image and the same flags, and reconnect it to `k3d-cicd`. Recheck its
+`k3d-cicd` IP afterwards; Argo CD's repository URL uses that IP.
+
+---
+
 ## Argo CD GitOps Lab Setup
 
 VynCICD also supports Argo CD as a separate CD execution owner. Argo CD
@@ -900,6 +1187,94 @@ GitOps repository:  labadmin/argocd-gitops
 Test application:   argocd-nginx-test
 ```
 
+### Install Argo CD
+
+Install a pinned release into the `k3d-cicd` cluster, then apply the lab caps
+below. Use the account that owns the cluster context, or a live kubeconfig from
+`k3d kubeconfig get cicd`.
+
+```bash
+ARGOCD_VERSION=v3.5.1
+kubectl --context k3d-cicd create namespace argocd
+kubectl --context k3d-cicd -n argocd apply --server-side \
+  -f "https://raw.githubusercontent.com/argoproj/argo-cd/${ARGOCD_VERSION}/manifests/install.yaml"
+kubectl --context k3d-cicd -n argocd rollout status deployment/argocd-server --timeout=300s
+```
+
+Apply the namespace quota:
+
+```bash
+kubectl --context k3d-cicd apply -f - <<'YAML'
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: argocd-quota
+  namespace: argocd
+spec:
+  hard:
+    requests.cpu: 500m
+    limits.cpu: 1500m
+    requests.memory: 1Gi
+    limits.memory: 2Gi
+    pods: "12"
+    services: "10"
+    configmaps: "20"
+    secrets: "20"
+YAML
+```
+
+Apply per-component requests and limits:
+
+```bash
+K="kubectl --context k3d-cicd -n argocd"
+$K set resources statefulset/argocd-application-controller --requests=cpu=100m,memory=256Mi --limits=cpu=500m,memory=512Mi
+$K set resources deployment/argocd-repo-server               --requests=cpu=50m,memory=128Mi  --limits=cpu=250m,memory=256Mi
+$K set resources deployment/argocd-server                    --requests=cpu=20m,memory=64Mi   --limits=cpu=150m,memory=128Mi
+$K set resources deployment/argocd-applicationset-controller --requests=cpu=20m,memory=64Mi   --limits=cpu=100m,memory=128Mi
+$K set resources deployment/argocd-redis                     --requests=cpu=10m,memory=32Mi   --limits=cpu=50m,memory=64Mi
+$K set resources deployment/argocd-notifications-controller  --requests=cpu=10m,memory=32Mi   --limits=cpu=50m,memory=64Mi
+```
+
+SSO is not used in this lab, so disable Dex (see [SSO and Dex](#sso-and-dex)):
+
+```bash
+kubectl --context k3d-cicd -n argocd scale deployment/argocd-dex-server --replicas=0
+```
+
+Retrieve the initial admin password. Change it after first login, then delete
+the secret:
+
+```bash
+kubectl --context k3d-cicd -n argocd get secret argocd-initial-admin-secret \
+  -o jsonpath='{.data.password}' | base64 -d; echo
+# after changing the password:
+kubectl --context k3d-cicd -n argocd delete secret argocd-initial-admin-secret
+```
+
+Then publish the private endpoint ([Access Argo CD in this lab](#access-argo-cd-in-this-lab)),
+create the token, and configure VynCICD.
+
+Verify:
+
+```bash
+kubectl --context k3d-cicd -n argocd get pods
+curl -sk https://127.0.0.1:8081/api/version
+```
+
+Expect six `Running` pods (no Dex) and `{"Version":"v3.5.1"}`.
+
+### SSO and Dex
+
+Dex provides SSO only; local `admin` login and API tokens do not need it. With
+`url` and `dex.config` unset in `argocd-cm`, Dex has nothing to serve. In this
+lab, `argocd-dex-server` (`ghcr.io/dexidp/dex:v2.45.0` with the Argo CD
+`v3.5.1` launcher) crashed on start with exit code `139` and no logs, so it is
+kept at `0` replicas. Argo CD does not manage its own installation here, so
+the scale setting persists.
+
+To enable SSO later, configure `url` and `dex.config` in `argocd-cm`, use the
+Dex image that matches the installed Argo CD release, then scale it to `1`.
+
 ### Argo CD resource caps
 
 Argo CD runs in its own namespace with hard resource limits. The current lab
@@ -911,7 +1286,7 @@ caps are:
 | Repo server | `250m` | `256Mi` |
 | Argo server | `150m` | `128Mi` |
 | Applicationset controller | `100m` | `128Mi` |
-| Dex server | `100m` | `128Mi` |
+| Dex server | `100m` | `128Mi` (scaled to `0`; SSO unused) |
 | Redis | `50m` | `64Mi` |
 | Notifications controller | `50m` | `64Mi` |
 
@@ -1203,6 +1578,8 @@ application reference before a run is created.
 | Run remains running | Polling not reached or Argo API unavailable | Refresh Runs; check `argoCdSyncStatus`, `argoCdHealthStatus`, and the private endpoint |
 | Argo HTTP 401/403 | Invalid token or insufficient Argo permission | Generate a fresh token; verify Argo project/application permissions |
 | Quota exceeded | `argocd` or test namespace cap reached | `kubectl describe resourcequota` before increasing any limit |
+| `argocd-dex-server` CrashLoopBackOff, exit `139` | Dex/launcher crash; SSO not configured | Scale Dex to `0` (see [SSO and Dex](#sso-and-dex)) |
+| Many `Evicted` pods | Node `DiskPressure` or ephemeral-storage shortage | Free host disk, then delete finished pods (below) |
 
 Inspect a VynCICD Argo run without exposing secrets:
 
@@ -1219,12 +1596,29 @@ for run in runs[:20]:
 PY
 ```
 
-Check port-forward and Argo from the VynCICD host:
+Check the private endpoint from the VynCICD host:
 
 ```bash
-pgrep -af 'kubectl.*port-forward.*argocd-server'
+docker inspect --format '{{json .HostConfig.PortBindings}}' k3d-cicd-serverlb
+kubectl --context k3d-cicd -n argocd get service argocd-server-private
 curl -sk https://127.0.0.1:8081/api/version
 ```
+
+Evicted pods stay listed after the node recovers. They use no CPU or memory,
+but hide real failures. Confirm node pressure has cleared and the host disk has
+headroom, then remove finished pods:
+
+```bash
+df -h /
+kubectl --context k3d-cicd describe nodes | grep -E 'DiskPressure|MemoryPressure'
+kubectl --context k3d-cicd -n argocd delete pod --field-selector=status.phase=Failed
+kubectl --context k3d-cicd -n argocd delete pod --field-selector=status.phase=Succeeded
+```
+
+The k3d nodes, Docker images, registry, and databases share the host root
+disk. Keep it well below the kubelet eviction threshold; reclaim space with
+`docker image prune` and `docker builder prune` after reviewing what they
+remove.
 
 Do not delete Argo applications or raise quotas as a first troubleshooting
 step. Diagnose the status and logs first.
@@ -1249,7 +1643,16 @@ kubectl --kubeconfig /tmp/cicd-live.yaml get ns
 rm -f /tmp/cicd-live.yaml
 ```
 
-Do not trust a stale kubeconfig pointing to an old `0.0.0.0` port.
+Do not trust a stale kubeconfig pointing to an old `0.0.0.0` port. Recreating
+the cluster also changes its certificates, so a saved kubeconfig (for example
+`<LABCICD_HOME>/kubeconfig/cicd.yaml`) fails with `connection refused` or
+`401`. Regenerate it as the cluster owner and hand it over:
+
+```bash
+k3d kubeconfig get cicd > /tmp/cicd.yaml
+sudo install -o labcicd -g labcicd -m 600 /tmp/cicd.yaml <LABCICD_HOME>/kubeconfig/cicd.yaml
+rm -f /tmp/cicd.yaml
+```
 
 ### Workload diagnosis
 
@@ -1295,10 +1698,33 @@ Reference registry:
 
 ```text
 Container: cicd-registry
+Image: registry:2
 Host port: 5050
 Container port: 5000
+Storage: Docker volume -> /var/lib/registry
+Networks: bridge, k3d-cicd
 URL: http://localhost:5050
 ```
+
+Install:
+
+```bash
+docker volume create cicd-registry-data
+docker run -d --name cicd-registry \
+  --restart unless-stopped \
+  -p 5050:5000 \
+  -v cicd-registry-data:/var/lib/registry \
+  registry:2
+docker network connect k3d-cicd cicd-registry
+curl -i --max-time 10 http://localhost:5050/v2/
+```
+
+> **Exposure:** this registry has no authentication or TLS. With
+> `-p 5050:5000` it binds to all interfaces, so anyone who can reach port
+> `5050` can pull and push images. If only the host runner and k3d need it,
+> publish it on loopback (`-p 127.0.0.1:5050:5000`); pods still use
+> `cicd-registry:5000` over the `k3d-cicd` network. For remote access, add
+> htpasswd authentication and TLS, or front it with Nginx HTTPS.
 
 Health check:
 
@@ -1402,13 +1828,20 @@ unchanged. Numeric settings enforce the same limits as the controls.
 - API URL must be reachable from the VynCICD server.
 - Kubeconfig must be readable by the VynCICD process.
 - ServiceAccount tokens display as `***configured***`.
+- **Container Registry:** set **Registry URL** (`http://localhost:5050` for the
+  lab registry; defaults from `REGISTRY_URL`). Leave **Username** and
+  **Password / Token** empty for the unauthenticated lab registry.
 - Registry tests run server-side.
+- Pods pull from `K8S_REGISTRY_URL` (`cicd-registry:5000`), which is set in the
+  environment, not this form.
 
 ### Pipeline
 
 - Retry count, timeout, and concurrency affect native runner behavior.
 - Jenkins URL, username, and API token configure Jenkins REST access.
 - Jenkins tokens are masked.
+- **Argo CD URL** and **Argo CD API Token** configure Argo CD access
+  (`https://127.0.0.1:8081` in this lab). The token is masked.
 
 ### Security Scans
 
@@ -1448,6 +1881,11 @@ OpenAI-compatible endpoints.
 
 - **Model** accepts a manually entered model ID for any provider. Replace retired
   models without a code update.
+- For Anthropic, use the exact Claude API model ID, such as `claude-sonnet-5-5`,
+  or shorthand for current Sonnet, Opus, and Haiku models (e.g. `sonnet-5-5`
+  or `claude:sonnet5.5`). Use the exact API ID for older models with different
+  naming. The connection test checks model availability for the API key without
+  generating a chat response.
 - API keys are masked as `***configured***`.
 - Groq connection retests and Copilot prefer the key saved through AI Copilot
   settings. The legacy Groq key is a fallback only.
@@ -1457,12 +1895,19 @@ OpenAI-compatible endpoints.
 **Test and save:**
 
 - **Test AI provider** tests the entered settings before saving.
+- Gemini test failures show the HTTP status with guidance for model, key/access,
+  quota, and service availability issues; timeouts are reported separately.
 - **Save Changes** remains available without a successful test.
 - A running test shows **Testing...**, followed by its result.
 - Editing settings clears previous results and discards results from tests
   started before the edit.
 - Other integration tests require saved settings and show a reminder while
   changes are unsaved.
+
+**Token usage:** Settings → AI Copilot (below the provider settings) keeps daily and all-time totals and
+breaks the last seven UTC dates down by provider and model, with request counts
+and prompt, completion, and total tokens. Usage saved before model tracking is
+included in the totals and labeled **Model not recorded** in the breakdown.
 
 ### DORA Targets
 
@@ -1695,21 +2140,15 @@ The production build is the authoritative compile/type validation. The existing 
 ## Final Mental Model
 
 ```text
-User
-  |
-  v
-VynCICD dashboard
-  |\
-  | \-- Native mode --> VynCICD runner --> Docker/Kubernetes
-  |
-  \---- Jenkinsfile mode --> Jenkins --> kubectl/Kubernetes
-                                  |
-                                  \--> Registry and build tools
+Gitea (source + GitOps) --webhook--> VynCICD (control plane: trigger, track, report)
+                                        |-- Native      --> VynCICD runner --> Registry --> Kubernetes
+                                        |-- Jenkinsfile --> Jenkins        --> Registry --> Kubernetes
+                                        \-- Argo CD     --> Argo CD <-- Gitea GitOps repo --> Kubernetes
 ```
 
 Operating principles:
 
-1. Keep execution ownership clear: native or Jenkins, never both.
+1. Keep execution ownership clear: one engine (native, Jenkins, or Argo CD) per pipeline.
 2. Keep host identities separate: `<SSH_USER>`, `vyncicd`, `labcicd`, and `jenkins`.
 3. Use least-privilege Kubernetes ServiceAccounts.
 4. Use hard resource limits for test environments.

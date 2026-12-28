@@ -12,6 +12,7 @@ import { fetchJson } from '@/lib/fetch-json'
 import { CONFIGURED_MASK, SECRET_SETTING_FIELDS } from '@/lib/settings-fields'
 import type { CopilotUsageSummary } from '@/lib/copilot-usage'
 import UpdaterPanel from '@/components/settings/UpdaterPanel'
+import ReleaseInfoPanel from '@/components/settings/ReleaseInfoPanel'
 import HistoryLogPanel from '@/components/settings/HistoryLogPanel'
 
 const TABS = [
@@ -290,7 +291,10 @@ function SettingsContent() {
         })}
       </div>
 
-      {tab === 'about' && <UpdaterPanel isAdmin={isAdmin} isSuperAdmin={account?.superAdmin === true} />}
+      {tab === 'about' && <div className="space-y-5">
+        <ReleaseInfoPanel isAdmin={isAdmin} />
+        <UpdaterPanel isAdmin={isAdmin} isSuperAdmin={account?.superAdmin === true} />
+      </div>}
       {tab === 'history' && <HistoryLogPanel isAdmin={isAdmin} />}
       <fieldset hidden={tab === 'about' || tab === 'history'} disabled={!isAdmin || saving} className="bg-[#0d1117] border border-slate-800/60 rounded-xl p-5 space-y-5">
 

@@ -1,12 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server'
 import crypto from 'crypto'
+import { getSettings } from '@/lib/settings-store'
 import { processWebhookPush } from '@/lib/webhook-utils'
 
-const WEBHOOK_SECRET = process.env.GITEA_WEBHOOK_SECRET ?? ''
-
 function verifySignature(body: string, sigHeader: string | null): boolean {
-  if (!sigHeader || !WEBHOOK_SECRET) return !WEBHOOK_SECRET
-  const expected = crypto.createHmac('sha256', WEBHOOK_SECRET).update(body).digest('hex')
+  const secret = getSettings().giteaWebhookSecret
+  if (!sigHeader || !secret) return !secret
+  const expected = crypto.createHmac('sha256', secret).update(body).digest('hex')
   const actual = sigHeader.replace(/^sha256=/, '')
   try {
     return crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(actual, 'hex'))
@@ -43,7 +43,7 @@ export async function POST(req: NextRequest) {
   const repoPayload = payload.repository as Record<string, unknown>
   const fullName = (repoPayload?.full_name as string) ?? ''
 
-  const created = processWebhookPush({ fullName, branch, commit, commitMessage, author, authorEmail, provider: 'gitea' }, req)
+  const created = await processWebhookPush({ fullName, branch, commit, commitMessage, author, authorEmail, provider: 'gitea' }, req)
 
   if (created.length === 0)
     return NextResponse.json({ ok: true, message: 'no matching pipelines', fullName, branch })

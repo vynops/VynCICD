@@ -42,6 +42,7 @@ async function isolated(run) {
     compiled.require = name => {
       if (name === '@/lib/user-store') return load('src', 'lib', 'user-store.ts')
       if (name === '@/lib/auth') return load('src', 'lib', 'auth.ts')
+      if (name === '@/lib/pipeline-dispatch') return load('src', 'lib', 'pipeline-dispatch.ts')
       if (name === '@/lib/updater-server') return {
         loadConfig: () => ({}), updaterStatus: () => ({ enabled: false }),
         checkRelease: async () => ({ enabled: false }), approve: () => ({ job: { status: 'queued' } }),

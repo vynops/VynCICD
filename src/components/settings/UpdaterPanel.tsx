@@ -39,15 +39,15 @@ export default function UpdaterPanel({ isAdmin, isSuperAdmin }: { isAdmin: boole
     && confirmation === verification.confirmation
 
   return <section className="space-y-5 rounded-xl border border-slate-800 bg-[#0d1117] p-5 text-sm text-slate-300">
-    <h3 className="font-semibold text-white">About &amp; client-approved updates</h3>
-    <p>Installed: {data?.installed ? `${data.installed.version} · ${data.installed.commit.slice(0, 12)} · ${data.installed.publishedAt}` : 'Unknown'}</p>
+    <h3 className="font-semibold text-white">Signed release installation</h3>
+    <p>Signed baseline: {data?.installed ? `${data.installed.version} · ${data.installed.commit.slice(0, 12)} · ${data.installed.publishedAt}` : 'Not enrolled'}</p>
     <p>Installation: {error || !data ? 'Unknown' : data.enabled ? 'Operator-enabled; approval required for each release' : 'Disabled by default'} · Worker: {error ? 'Unknown' : data?.worker ?? 'Unknown'}</p>
     <p className="text-xs text-slate-500">Verification never modifies application files. Client data, secrets, dependencies and configuration are not updated. Installation stops the app while building.</p>
     {data?.baselineError && <p role="alert" className="text-amber-400">{data.baselineError}</p>}
     {(error || actionError) && <p role="alert" className="text-red-400">{actionError || 'Updater status failed; displayed information may be stale.'}</p>}
     <div className="flex flex-wrap gap-2">
-      <button className={buttonClass} disabled={busy || !!active || !!error} onClick={() => act('check')}>Check latest release</button>
-      <button className={buttonClass} disabled={!isSuperAdmin || busy || !!active || !!error} onClick={() => act('verify')}>Read-only verification</button>
+      <button className={buttonClass} disabled={busy || !!active || !!error || !data?.installed} onClick={() => act('check')}>Check latest release</button>
+      <button className={buttonClass} disabled={!isSuperAdmin || busy || !!active || !!error || !data?.installed} onClick={() => act('verify')}>Read-only verification</button>
     </div>
     {!isSuperAdmin && <p className="text-xs text-slate-400">Only the designated super-admin can verify and approve updates. An operator must designate one on existing installations.</p>}
     {data?.check && <div className="space-y-2">

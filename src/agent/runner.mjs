@@ -360,7 +360,8 @@ async function processRun(run, settings) {
 
 async function poll() {
   try {
-    const runs = await apiFetch(`/api/runs?status=pending&limit=5`)
+    const runs = (await apiFetch(`/api/runs?status=pending&executionMode=native&limit=5`))
+      .filter(run => (run.executionMode ?? 'native') === 'native')
     const settings = await getRuntimeSettings()
     const capacity = Math.max(0, Number(settings.buildConcurrency) - inFlight.size)
     for (const run of runs.slice(0, capacity)) {
