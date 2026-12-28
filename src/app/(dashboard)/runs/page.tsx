@@ -54,9 +54,42 @@ function StageDetail({ stage }: { stage: StageRun }) {
   )
 }
 
+function isLoopbackUrl(url?: string) {
+  try { return /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/i.test(new URL(url ?? '').hostname) } catch { return false }
+}
+
+function ExternalLink({ href, label }: { href?: string; label: string }) {
+  if (!href) return null
+  if (isLoopbackUrl(href)) return <span className="ml-3 text-slate-400" title={href}>{label}: only reachable on the server</span>
+  return <a href={href} target="_blank" rel="noreferrer" className="ml-3 underline hover:text-white">{label}</a>
+}
+
+function JenkinsConsole({ runId }: { runId: string }) {
+  const [open, setOpen] = useState(false)
+  const { data, error, isLoading } = useSWR<{ consoleText: string }>(open ? `/api/runs/${encodeURIComponent(runId)}/jenkins` : null, fetchJson)
+  const lines = (data?.consoleText ?? '').trimEnd().split('\n')
+  return (
+    <div className="mt-2">
+      <button onClick={() => setOpen(v => !v)} className="flex items-center gap-1 text-xs text-blue-300 hover:text-white">
+        {open ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />} Jenkins console output
+      </button>
+      {open && (
+        <pre className="mt-2 max-h-96 overflow-auto bg-slate-950/80 border border-slate-800/40 rounded-lg p-3 text-[11px] font-mono text-slate-400 whitespace-pre-wrap">
+          {isLoading ? 'Loading…' : error ? 'Jenkins console could not be loaded.' : data?.consoleText ? lines.slice(-300).join('\n') : 'No console output recorded.'}
+        </pre>
+      )}
+    </div>
+  )
+}
+
 function RunDetail({ run }: { run: PipelineRun }) {
+  const external = run.executionMode === 'jenkinsfile' || run.executionMode === 'argocd'
+  const argoAppUrl = run.argoCdUrl && run.argoCdApplication?.trim()
+    ? `${run.argoCdUrl.replace(/\/$/, '')}/applications/${encodeURIComponent(run.argoCdApplication.trim())}`
+    : run.argoCdUrl
   return (
     <div className="bg-[#0d1117] border border-emerald-500/30 rounded-xl p-5 mt-2">
+      <div className="text-[10px] text-slate-500 mb-2">Run ID · <span className="font-mono text-slate-300 select-all">{run.id}</span></div>
       <Link href={`/security?runId=${encodeURIComponent(run.id)}`} className="inline-block text-xs text-emerald-400 hover:underline mb-4">
         View security findings for this run
       </Link>
@@ -85,7 +118,7 @@ function RunDetail({ run }: { run: PipelineRun }) {
       {run.executionMode === 'jenkinsfile' && (
         <div className="mb-4 p-3 rounded-lg bg-blue-500/10 border border-blue-500/20 text-xs text-blue-300">
           Jenkinsfile pipeline{run.jenkinsBuildNumber != null ? ` · build #${run.jenkinsBuildNumber}` : ''}
-          {run.jenkinsBuildUrl && <a href={run.jenkinsBuildUrl} target="_blank" rel="noreferrer" className="ml-2 underline hover:text-white">Open Jenkins</a>}
+          {run.jenkinsBuildUrl && <ExternalLink href={run.jenkinsBuildUrl} label="Open Jenkins" />}
         </div>
       )}
       {run.executionMode === 'argocd' && (
@@ -93,7 +126,7 @@ function RunDetail({ run }: { run: PipelineRun }) {
           Argo CD application: <span className="font-mono">{run.argoCdApplication?.trim() || 'Not recorded'}</span>
           <span className="ml-3">Sync: {run.argoCdSyncStatus ?? 'Pending'}</span>
           <span className="ml-3">Health: {run.argoCdHealthStatus ?? 'Pending'}</span>
-          {run.argoCdUrl && <a href={run.argoCdUrl} target="_blank" rel="noreferrer" className="ml-3 underline hover:text-white">Open Argo CD</a>}
+          <ExternalLink href={argoAppUrl} label="Open Argo CD" />
           {!run.argoCdApplication?.trim() && <p className="mt-2 text-amber-400">This run cannot be refreshed without its saved Argo CD application reference. Its recorded status has not been changed.</p>}
         </div>
       )}
@@ -105,7 +138,16 @@ function RunDetail({ run }: { run: PipelineRun }) {
       )}
       <div className="space-y-2">
         <div className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2">Stages</div>
+        {run.stages.length === 0 && external && (
+          <p className="text-xs text-slate-500">
+            {run.executionMode === 'argocd'
+              ? 'This pipeline runs in Argo CD, which syncs the application; there are no VynCICD stages. Sync and health status are shown above.'
+              : 'This pipeline runs in Jenkins; its stages are defined in the Jenkinsfile. Use the console output below or open the build in Jenkins.'}
+          </p>
+        )}
+        {run.stages.length === 0 && !external && <p className="text-xs text-slate-500">No stages recorded.</p>}
         {run.stages.map(stage => <StageDetail key={stage.name} stage={stage} />)}
+        {run.executionMode === 'jenkinsfile' && run.jenkinsBuildUrl && <JenkinsConsole runId={run.id} />}
       </div>
     </div>
   )
@@ -236,7 +278,7 @@ function RunsContent() {
       {focusedError && <p role="alert" className="text-sm text-red-400">The referenced run could not be loaded. It may have been removed from retained history.</p>}
       {focusedRun && (
         <section className="bg-[#0d1117] border border-emerald-500/30 rounded-xl p-4" aria-label="Referenced pipeline run">
-          <div className="text-xs font-semibold text-white mb-3">Referenced run · {focusedRun.id}</div>
+          <div className="text-xs font-semibold text-white mb-3">Referenced run</div>
           <RunDetail run={focusedRun} />
         </section>
       )}

@@ -35,11 +35,15 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     const terminal = health === 'Healthy' && sync === 'Synced'
     const failed = ['Failed', 'Error'].includes(operation) || health === 'Degraded'
     const status = terminal ? 'success' : failed ? 'failed' : 'running'
+    const finishedAt = new Date().toISOString()
     const patch = {
       status: status as 'success' | 'failed' | 'running',
       argoCdSyncStatus: sync,
       argoCdHealthStatus: health,
-      ...(terminal || failed ? { finishedAt: new Date().toISOString() } : {}),
+      ...(terminal || failed ? {
+        finishedAt,
+        ...(run.startedAt ? { durationMs: Date.parse(finishedAt) - Date.parse(run.startedAt) } : {}),
+      } : {}),
       ...(failed ? { error: app.status?.health?.message ?? `Argo CD operation ${operation || health}.` } : {}),
     }
     const updated = updateRun(id, patch)

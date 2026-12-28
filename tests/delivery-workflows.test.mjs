@@ -200,7 +200,7 @@ test('incomplete Argo records report a configuration conflict without changing h
 })
 
 test('successful Argo CD polls record one deployment per run', async () => {
-  const run = { id: 'run-a', pipelineId: 'pipe-a', pipelineName: 'argo', repoFullName: 'team/repo', commit: 'abcdef123', author: 'dev', executionMode: 'argocd', status: 'running', argoCdApplication: 'app-a', durationMs: 5 }
+  const run = { id: 'run-a', pipelineId: 'pipe-a', pipelineName: 'argo', repoFullName: 'team/repo', commit: 'abcdef123', author: 'dev', executionMode: 'argocd', status: 'running', argoCdApplication: 'app-a', startedAt: new Date(Date.now() - 60000).toISOString() }
   const deployments = []
   const route = loadRoute('src/app/api/runs/[id]/argocd/route.ts', {
     '@/lib/auth': { requireRole: async () => ({}) },
@@ -223,6 +223,7 @@ test('successful Argo CD polls record one deployment per run', async () => {
   assert.equal(deployments[0].environment, 'staging')
   assert.equal(deployments[0].k8sNamespace, 'staging')
   assert.equal(deployments[0].version, 'abcdef1')
+  assert.ok(run.durationMs >= 60000 && run.durationMs < 70000)
 })
 
 test('successful Jenkins runs without a target environment are not deployments', async () => {
