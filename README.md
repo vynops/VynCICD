@@ -303,7 +303,7 @@ sync. Argo CD pipelines without an application are skipped and audited.
 |---|---:|---|---|
 | VynCICD | `3050` | via Nginx `80`/`443` | Dashboard and API |
 | Jenkins | `8080` | `0.0.0.0` | Jenkins web/API |
-| Docker Registry | `5050` | `0.0.0.0` | Registry API on host |
+| Docker Registry | `5050` | `127.0.0.1` only | Registry API on host (pods use `cicd-registry:5000`) |
 | k3d-cicd API | `41815` host / `6443` cluster | `0.0.0.0` | Kubernetes API |
 | Gitea web | `3300` | `0.0.0.0` | Repository web/API |
 | Gitea SSH | `10022` | `0.0.0.0` | Git over SSH |
@@ -442,7 +442,7 @@ GITEA_TOKEN=<gitea-api-token>
 GITEA_WEBHOOK_SECRET=<webhook-secret>
 
 K8S_API_URL=https://127.0.0.1:<live-port>
-K8S_KUBECONFIG=/home/labcicd/kubeconfig/cicd.yaml
+K8S_KUBECONFIG=/home/vyncicd/.kube/vyncicd-deployer.yaml
 
 REGISTRY_URL=http://localhost:5050
 K8S_REGISTRY_URL=cicd-registry:5000
@@ -1659,6 +1659,57 @@ sudo install -o labcicd -g labcicd -m 600 /tmp/cicd.yaml <LABCICD_HOME>/kubeconf
 rm -f /tmp/cicd.yaml
 ```
 
+That admin kubeconfig is for the cluster owner only (mode `600`). Do not give
+it to VynCICD: the runner passes `KUBECONFIG` to every stage command.
+
+### Scoped VynCICD credentials
+
+VynCICD uses two least-privilege service accounts in `default`:
+
+| Account | Used for | Permissions |
+|---|---|---|
+| `vyncicd-reader` | **Settings -> Kubernetes -> Service Account Token** | ClusterRole `view` (no secrets) |
+| `vyncicd-deployer` | Runner `deploy` stages via `K8S_KUBECONFIG` / runner `KUBECONFIG` | get/list/watch/create/update/patch Deployments, Services, Jobs in `dev`, `staging`, `production` only |
+
+Create the deployer and a long-lived token Secret:
+
+```bash
+kubectl --context k3d-cicd create namespace staging --dry-run=client -o yaml | kubectl --context k3d-cicd apply -f -
+kubectl --context k3d-cicd -n default create serviceaccount vyncicd-deployer
+kubectl --context k3d-cicd create clusterrole vyncicd-deployer \
+  --verb=get,list,watch,create,update,patch \
+  --resource=deployments.apps,services,jobs.batch
+for ns in dev staging production; do
+  kubectl --context k3d-cicd -n $ns create rolebinding vyncicd-deployer \
+    --clusterrole=vyncicd-deployer --serviceaccount=default:vyncicd-deployer
+done
+kubectl --context k3d-cicd apply -f - <<'EOF'
+apiVersion: v1
+kind: Secret
+type: kubernetes.io/service-account-token
+metadata:
+  name: vyncicd-deployer-token
+  namespace: default
+  annotations: { kubernetes.io/service-account.name: vyncicd-deployer }
+EOF
+```
+
+Build `/home/vyncicd/.kube/vyncicd-deployer.yaml` (owner `vyncicd`, mode
+`600`) with `server: https://127.0.0.1:<live-port>`, the cluster
+`certificate-authority-data` (keep TLS verification on), and the token from
+`vyncicd-deployer-token`. Do the same for `vyncicd-reader` with a
+`vyncicd-reader-token` Secret and paste that token into Settings. Verify:
+
+```bash
+KC=/home/vyncicd/.kube/vyncicd-deployer.yaml
+kubectl --kubeconfig $KC auth can-i create deployments -n dev      # yes
+kubectl --kubeconfig $KC auth can-i get secrets -n dev             # no
+kubectl --kubeconfig $KC auth can-i create deployments -n kube-system  # no
+```
+
+Revoke either account by deleting its `*-token` Secret. Recreating the cluster
+invalidates both tokens and the CA; regenerate them and update Settings.
+
 ### Workload diagnosis
 
 ```bash
@@ -1704,7 +1755,7 @@ Reference registry:
 ```text
 Container: cicd-registry
 Image: registry:2
-Host port: 5050
+Host port: 127.0.0.1:5050 (loopback only)
 Container port: 5000
 Storage: Docker volume -> /var/lib/registry
 Networks: bridge, k3d-cicd
@@ -1717,19 +1768,21 @@ Install:
 docker volume create cicd-registry-data
 docker run -d --name cicd-registry \
   --restart unless-stopped \
-  -p 5050:5000 \
+  -p 127.0.0.1:5050:5000 \
   -v cicd-registry-data:/var/lib/registry \
   registry:2
 docker network connect k3d-cicd cicd-registry
 curl -i --max-time 10 http://localhost:5050/v2/
 ```
 
-> **Exposure:** this registry has no authentication or TLS. With
-> `-p 5050:5000` it binds to all interfaces, so anyone who can reach port
-> `5050` can pull and push images. If only the host runner and k3d need it,
-> publish it on loopback (`-p 127.0.0.1:5050:5000`); pods still use
-> `cicd-registry:5000` over the `k3d-cicd` network. For remote access, add
-> htpasswd authentication and TLS, or front it with Nginx HTTPS.
+> **Exposure:** this registry has no authentication or TLS, so publish it on
+> loopback only (`-p 127.0.0.1:5050:5000`). The host runner uses
+> `localhost:5050`; k3d nodes, pods and Jenkins use `cicd-registry:5000` over
+> the `k3d-cicd` network. Publishing `-p 5050:5000` binds all interfaces and
+> Docker bypasses the host firewall, letting anyone who reaches port `5050`
+> pull and replace images. For remote access, add htpasswd authentication and
+> TLS, or front it with Nginx HTTPS; for ad-hoc admin access use an SSH tunnel
+> (`ssh -L 5050:127.0.0.1:5050 <user>@<host>`).
 
 Health check:
 
