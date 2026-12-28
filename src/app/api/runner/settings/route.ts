@@ -18,5 +18,7 @@ export async function GET(req: NextRequest) {
     defaultRetryCount: settings.defaultRetryCount,
     defaultTimeoutMinutes: settings.defaultTimeoutMinutes,
     buildConcurrency: settings.buildConcurrency,
+    giteaUrl: settings.giteaUrl,
+    giteaToken: settings.giteaToken,
   })
 }

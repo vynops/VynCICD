@@ -331,3 +331,13 @@ test('release check compares the installed commit with the latest GitHub release
   assert.equal(unknown.status, 'unknown')
   assert.equal(unknown.release.tag, 'v1.2.0')
 })
+
+test('runner clones from saved Gitea settings before env fallback and masks the token', async () => {
+  const { giteaCloneSource } = await import('../src/agent/gitea-source.mjs')
+  const env = { GITEA_URL: 'http://env-gitea:3000', GITEA_TOKEN: 'env-token' }
+  const saved = giteaCloneSource({ giteaUrl: 'http://127.0.0.1:3300/', giteaToken: 'saved-token' }, env, 'owner/repo')
+  assert.equal(saved.url, 'http://oauth2:saved-token@127.0.0.1:3300/owner/repo.git')
+  assert.equal(saved.redact(`fatal: unable to access '${saved.url}'`), "fatal: unable to access 'http://oauth2:***@127.0.0.1:3300/owner/repo.git'")
+  assert.equal(giteaCloneSource({ giteaUrl: '', giteaToken: '' }, env, 'owner/repo').url, 'http://oauth2:env-token@env-gitea:3000/owner/repo.git')
+  assert.equal(giteaCloneSource(null, {}, 'owner/repo').url, 'http://localhost:10080/owner/repo.git')
+})

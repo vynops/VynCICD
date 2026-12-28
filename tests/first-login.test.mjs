@@ -72,7 +72,7 @@ async function isolated(run) {
         },
       }
       if (name === '@/lib/settings-store') return {
-        getSettings: () => ({ defaultTimeoutMinutes: 30, defaultRetryCount: 1 }),
+        getSettings: () => ({ defaultTimeoutMinutes: 30, defaultRetryCount: 1, giteaUrl: 'http://gitea.test', giteaToken: 'synthetic-gitea-token' }),
       }
       if (name === '@/lib/jenkins') return { triggerJenkinsJob: async () => ({ queueUrl: 'synthetic-queue' }) }
       if (name === '@/lib/argocd') return { syncArgoApplication: async () => {} }
@@ -448,6 +448,20 @@ test('missing runner secrets cannot bypass route authorization', () => isolated(
   assert.equal((await settings.GET(fixture.request('/api/runner/settings', token, undefined, {
     'x-runner-token': 'anything',
   }))).status, 401)
+}))
+
+test('runner settings expose saved Gitea clone credentials only to the runner', () => isolated(async fixture => {
+  const settings = fixture.load('src', 'app', 'api', 'runner', 'settings', 'route.ts')
+  assert.equal((await settings.GET(fixture.request('/api/runner/settings', undefined, undefined, {
+    'x-runner-token': 'wrong',
+  }))).status, 401)
+  const response = await settings.GET(fixture.request('/api/runner/settings', undefined, undefined, {
+    'x-runner-token': process.env.RUNNER_SECRET,
+  }))
+  assert.equal(response.status, 200)
+  const body = await response.json()
+  assert.equal(body.giteaUrl, 'http://gitea.test')
+  assert.equal(body.giteaToken, 'synthetic-gitea-token')
 }))
 
 test('corrupt existing user storage fails explicitly instead of recreating bootstrap credentials', context => isolated(async fixture => {

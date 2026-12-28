@@ -18,6 +18,7 @@
  *   REGISTRY_URL          — Docker registry (default: localhost:5050)
  *   RUNNER_WORKSPACE      — temp build dir (default: /tmp/vyncicd-runner)
  *   MAX_STAGE_TIMEOUT_MS  — stage timeout (default: 300000 = 5 min)
+ *   GITEA_URL / GITEA_TOKEN — clone source fallback; Settings > Repositories > Gitea takes precedence
  */
 
 import { execFile, spawn } from 'node:child_process'
@@ -26,6 +27,7 @@ import { mkdirSync, rmSync, existsSync } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { executeSecurityScans } from './security-scan.mjs'
+import { giteaCloneSource } from './gitea-source.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -265,15 +267,11 @@ async function executeStage(run, stage, workDir, settings) {
 
 // ── Clone or update repo ──────────────────────────────────────────────────────
 
-async function prepareWorkdir(run) {
+async function prepareWorkdir(run, settings) {
   const safeId = run.id.replace(/[^a-z0-9-]/gi, '')
   const workDir = path.join(WORKSPACE, safeId)
 
-  const GITEA_URL = process.env.GITEA_URL ?? 'http://localhost:10080'
-  const GITEA_TOKEN = process.env.GITEA_TOKEN ?? ''
-  const repoUrl = GITEA_TOKEN
-    ? GITEA_URL.replace('://', `://oauth2:${GITEA_TOKEN}@`) + `/${run.repoFullName}.git`
-    : `${GITEA_URL}/${run.repoFullName}.git`
+  const { url: repoUrl, redact } = giteaCloneSource(settings, process.env, run.repoFullName)
 
   if (existsSync(workDir)) rmSync(workDir, { recursive: true, force: true })
   mkdirSync(workDir, { recursive: true })
@@ -285,7 +283,7 @@ async function prepareWorkdir(run) {
     ], { timeout: 60000 })
     console.log(`[runner] clone ok → ${workDir}`)
   } catch (err) {
-    console.warn(`[runner] clone failed: ${err.message} — running stages without repo`)
+    console.warn(`[runner] clone failed: ${redact(err.message)} — running stages without repo`)
   }
 
   return workDir
@@ -303,7 +301,7 @@ async function processRun(run, settings) {
     // Claim the run
     await patchRun(run.id, { status: 'running' })
 
-    const workDir = await prepareWorkdir(run)
+    const workDir = await prepareWorkdir(run, settings)
 
     for (const stage of run.stages) {
       if (stage.status === 'success' || stage.status === 'skipped') continue

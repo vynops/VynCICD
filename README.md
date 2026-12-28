@@ -524,6 +524,11 @@ pm2 logs vyncicd-runner --lines 100
 
 The runner is not required for Jenkinsfile pipelines. Jenkins executes those runs.
 
+The runner clones Gitea repositories using the URL and token saved in
+**Repositories > Gitea**, fetched from `/api/runner/settings` with its
+`RUNNER_SECRET`. `GITEA_URL` / `GITEA_TOKEN` in the runner's environment are
+used only when those settings are empty. The token is masked in clone error logs.
+
 ---
 
 ## Connect A Repository
