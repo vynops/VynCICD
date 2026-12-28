@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { requireRole } from '@/lib/auth'
 import { loadPipelines, savePipelines, type Pipeline } from '@/lib/data-store'
 import { recordAuditBestEffort } from '@/lib/audit-store'
+import { deployEnvironments, deployStageProblems, normalizeStages } from '@/lib/clusters'
 
 export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const auth = await requireRole(req, 'editor')
@@ -25,7 +26,17 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     recordAuditBestEffort(auth.id, 'pipeline.update', 'failed', `pipeline=${id};reason=not_found`, req)
     return NextResponse.json({ error: 'Not found' }, { status: 404 })
   }
-  pipelines[idx] = { ...pipelines[idx], ...body, updatedAt: new Date().toISOString() }
+  const merged: Pipeline = { ...pipelines[idx], ...body }
+  if ((merged.executionMode ?? 'native') === 'native' && body.stages !== undefined) {
+    merged.stages = normalizeStages(body.stages)
+    merged.environments = deployEnvironments(merged.stages)
+    const problems = deployStageProblems(merged.stages)
+    if (problems.length) {
+      recordAuditBestEffort(auth.id, 'pipeline.update', 'denied', `pipeline=${id};reason=invalid_deploy_target`, req)
+      return NextResponse.json({ error: problems.join(' '), problems }, { status: 400 })
+    }
+  }
+  pipelines[idx] = { ...merged, updatedAt: new Date().toISOString() }
   savePipelines(pipelines)
   recordAuditBestEffort(auth.id, 'pipeline.update', 'succeeded', `pipeline=${id};fields=${Object.keys(body).sort().join(',')}`, req)
   return NextResponse.json(pipelines[idx])

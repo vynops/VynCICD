@@ -47,8 +47,8 @@ export interface PipelineStage {
   allowFailure?: boolean
   timeoutMinutes?: number
   retryCount?: number
-  environment?: string
-  clusterName?: string    // explicit k8s context — overrides environment's clusterName
+  environment?: string    // deploy stages: the environment decides the cluster; the manifest decides the namespace
+  clusterName?: string    // legacy per-stage override; ignored — deploy targets resolve through the environment
   condition?: string
   parallel?: boolean
 }
@@ -138,13 +138,35 @@ export interface Environment {
   name: string
   type: EnvType
   url?: string
-  clusterName?: string     // k8s cluster context — passed as $DEPLOY_CLUSTER to runner
-  k8sNamespace?: string    // k8s namespace — passed as $DEPLOY_NAMESPACE to runner
+  clusterName?: string     // name of a registered cluster (clusters.json) — the only deploy target this environment selects
+  k8sNamespace?: string    // legacy; ignored — the deploy manifest decides the namespace
   protected: boolean
   requiresApproval: boolean
   approvers: string[]    // user emails
   variables: Record<string, string>
   createdAt: string
+}
+
+// ─── Cluster ─────────────────────────────────────────────────────────────────
+export interface ClusterCheck {
+  ok: boolean
+  checkedAt: string
+  version?: string
+  server?: string
+  context?: string
+  defaultNamespace?: string
+  canDeploy: boolean
+  clusterAdmin: boolean
+  errors: string[]
+}
+export interface Cluster {
+  id: string
+  name: string
+  kubeconfigPath: string   // path on the VynCICD server; the credential itself is never stored or returned
+  context?: string
+  lastCheck?: ClusterCheck
+  createdAt: string
+  updatedAt: string
 }
 
 // ─── Deployment ───────────────────────────────────────────────────────────────
@@ -238,6 +260,9 @@ export function addRun(run: Omit<PipelineRun, 'id'>): PipelineRun {
 
 export function loadEnvironments(): Environment[] { return load('environments.json', []) }
 export function saveEnvironments(e: Environment[]) { save('environments.json', e) }
+
+export function loadClusters(): Cluster[] { return load('clusters.json', []) }
+export function saveClusters(c: Cluster[]) { save('clusters.json', c) }
 
 export function loadDeployments(): Deployment[] { return load('deployments.json', []) }
 export function saveDeployments(d: Deployment[]) { save('deployments.json', d) }

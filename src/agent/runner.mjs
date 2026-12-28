@@ -14,7 +14,8 @@
  *   VYNCICD_URL           — base URL of the app (default: http://localhost:3050)
  *   RUNNER_SECRET         — must match RUNNER_SECRET / VYNCICD_SECRET on server
  *   POLL_INTERVAL_MS      — poll frequency (default: 5000)
- *   KUBECONFIG            — path to kubeconfig (default: /home/labcicd/kubeconfig/cicd.yaml)
+ *   KUBECONFIG            — kubeconfig exposed to shell stages (default: /home/labcicd/kubeconfig/cicd.yaml);
+ *                           deploy stages use the cluster registered for their environment instead
  *   REGISTRY_URL          — Docker registry (default: localhost:5050)
  *   RUNNER_WORKSPACE      — temp build dir (default: /tmp/vyncicd-runner)
  *   MAX_STAGE_TIMEOUT_MS  — stage timeout (default: 300000 = 5 min)
@@ -28,6 +29,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { executeSecurityScans } from './security-scan.mjs'
 import { giteaCloneSource } from './gitea-source.mjs'
+import { executeDeployStage } from './deploy-stage.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -206,29 +208,12 @@ async function executeStage(run, stage, workDir, settings) {
       skipped = result.skipped
 
     } else if (type === 'deploy') {
-      const stageEnv = stage.environment ?? run.environment ?? 'dev'
-      const namespace = stageEnv === 'production' ? 'production' : stageEnv === 'staging' ? 'staging' : 'dev'
-      const rawManifest = stage.manifest ?? stage.run
-      if (!rawManifest) {
-        onLines(['[runner] no manifest or run command for deploy stage'])
-        exitCode = 1
-      } else {
-        // Resolve ${K8S_IMAGE}, ${COMMIT}, etc. in the manifest
-        const manifest = resolveTemplate(rawManifest, env)
-        const manifestPath = path.join(workDir, `${name}.yaml`)
-        const { writeFileSync } = await import('node:fs')
-        writeFileSync(manifestPath, manifest, 'utf8')
-        onLines([`[kubectl] applying manifest to namespace=${namespace}`])
-        const result = await runCommand(
-          'kubectl',
-          ['--kubeconfig', KUBECONFIG, '-n', namespace, 'apply', '-f', manifestPath],
-          { cwd: workDir, env },
-          onLines,
-          timeoutMs
-        )
-        exitCode = result.exitCode
-        durationMs = result.durationMs
-      }
+      const result = await executeDeployStage({
+        run, stage, workDir, env, timeoutMs, runCommand, onLines, resolveTemplate,
+        resolveTarget: environment => apiFetch(`/api/runner/deploy-target?environment=${encodeURIComponent(environment)}`),
+      })
+      exitCode = result.exitCode
+      durationMs = result.durationMs
 
     } else if (type === 'notify') {
       onLines([`[notify] stage type "notify" — notification sent (stub)`])

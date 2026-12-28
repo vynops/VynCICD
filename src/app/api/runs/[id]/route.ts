@@ -5,6 +5,7 @@ import { getSettings } from '@/lib/settings-store'
 import { notifyBuildFailed, notifyBuildSucceeded, notifyIncidentOpened } from '@/lib/notifier'
 import { requireRole } from '@/lib/auth'
 import { recordAuditBestEffort } from '@/lib/audit-store'
+import { resolveDeployTarget } from '@/lib/clusters'
 
 const RUNNER_SECRET = process.env.RUNNER_SECRET ?? process.env.VYNCICD_SECRET ?? ''
 
@@ -36,25 +37,19 @@ export async function GET(
   const run = runs.find(r => r.id === id)
   if (!run) return NextResponse.json({ error: 'not found' }, { status: 404 })
 
-  // Enrich deploy stages with resolved environment variables
+  // Enrich deploy stages with the environment's registered cluster
   const environments = loadEnvironments()
   const enriched = {
     ...run,
     stages: run.stages.map(stage => {
       if (stage.type !== 'deploy' || !stage.environment) return stage
-      // Prefer env with clusterName set when there are duplicates by name
-      const matching = environments.filter(e => e.name === stage.environment)
-      const env = matching.find(e => e.clusterName || e.variables?.['CLUSTER']) ?? matching[0]
-      // stage.clusterName takes priority over environment record lookup
-      const resolvedCluster = stage.clusterName
-        || env?.clusterName
-        || (env?.variables?.['CLUSTER'] as string | undefined)
-        || ''
+      const target = resolveDeployTarget(stage.environment, environments)
+      const env = environments.find(e => e.name === stage.environment)
       return {
         ...stage,
         deployEnvVars: {
           DEPLOY_ENV:     stage.environment,
-          DEPLOY_CLUSTER: resolvedCluster,
+          DEPLOY_CLUSTER: target.ok ? target.cluster.name : '',
           DEPLOY_URL:     env?.url ?? '',
         },
       }

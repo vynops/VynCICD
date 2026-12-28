@@ -1,17 +1,37 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireRole } from '@/lib/auth'
 import { loadEnvironments, saveEnvironments } from '@/lib/data-store'
+import { pipelinesUsingEnvironment, validateEnvironment } from '@/lib/clusters'
+import { recordAuditBestEffort } from '@/lib/audit-store'
 
 export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const auth = await requireRole(req, 'admin')
   if (auth instanceof NextResponse) return auth
   const { id } = await params
-  const body = await req.json()
+  let body: unknown
+  try { body = await req.json() } catch { return NextResponse.json({ error: 'Invalid environment JSON.' }, { status: 400 }) }
   const envs = loadEnvironments()
   const idx = envs.findIndex(e => e.id === id)
   if (idx === -1) return NextResponse.json({ error: 'Not found' }, { status: 404 })
-  envs[idx] = { ...envs[idx], ...body }
+  const result = validateEnvironment(body, envs, undefined, id)
+  if ('error' in result) {
+    recordAuditBestEffort(auth.id, 'environment.update', 'denied', `environment=${envs[idx].name};reason=${result.status}`, req)
+    return NextResponse.json({ error: result.error }, { status: result.status })
+  }
+  const current = envs[idx]
+  if (result.value.name !== current.name) {
+    const users = pipelinesUsingEnvironment(current.name)
+    if (users.length) {
+      return NextResponse.json({
+        error: `Environment "${current.name}" is used by pipeline(s): ${users.map(p => p.name).join(', ')}. It cannot be renamed.`,
+      }, { status: 409 })
+    }
+  }
+  const { k8sNamespace: _legacyNamespace, ...rest } = current
+  void _legacyNamespace
+  envs[idx] = { ...rest, ...result.value }
   saveEnvironments(envs)
+  recordAuditBestEffort(auth.id, 'environment.update', 'succeeded', `environment=${envs[idx].name};cluster=${envs[idx].clusterName}`, req)
   return NextResponse.json(envs[idx])
 }
 
@@ -20,6 +40,15 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
   if (auth instanceof NextResponse) return auth
   const { id } = await params
   const envs = loadEnvironments()
+  const env = envs.find(e => e.id === id)
+  if (!env) return NextResponse.json({ error: 'Not found' }, { status: 404 })
+  const users = pipelinesUsingEnvironment(env.name)
+  if (users.length) {
+    return NextResponse.json({
+      error: `Environment "${env.name}" is used by pipeline(s): ${users.map(p => p.name).join(', ')}. Change those pipelines first.`,
+    }, { status: 409 })
+  }
   saveEnvironments(envs.filter(e => e.id !== id))
+  recordAuditBestEffort(auth.id, 'environment.delete', 'succeeded', `environment=${env.name}`, req)
   return NextResponse.json({ ok: true })
 }

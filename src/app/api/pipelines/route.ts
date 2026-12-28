@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { requireRole } from '@/lib/auth'
 import { loadPipelines, savePipelines, loadRepos, type Pipeline } from '@/lib/data-store'
 import { recordAuditBestEffort } from '@/lib/audit-store'
+import { deployEnvironments, deployStageProblems, normalizeStages } from '@/lib/clusters'
 import crypto from 'crypto'
 
 export async function GET(req: NextRequest) {
@@ -57,6 +58,14 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'repo not found' }, { status: 404 })
   }
 
+  const isNative = executionMode !== 'jenkinsfile' && executionMode !== 'argocd'
+  const cleanStages = isNative ? normalizeStages(stages) : []
+  const problems = isNative ? deployStageProblems(cleanStages) : []
+  if (problems.length) {
+    recordAuditBestEffort(auth.id, 'pipeline.create', 'denied', 'reason=invalid_deploy_target', req)
+    return NextResponse.json({ error: problems.join(' '), problems }, { status: 400 })
+  }
+
   const now = new Date().toISOString()
   const pipeline: Pipeline = {
     id: `p-${crypto.randomUUID().slice(0, 8)}`,
@@ -66,8 +75,8 @@ export async function POST(req: NextRequest) {
     executionMode: executionMode === 'jenkinsfile' || executionMode === 'argocd' ? executionMode : 'native',
     branch,
     triggerOn: triggerOn ?? ['push'],
-    stages: stages ?? [],
-    environments: environments ?? [],
+    stages: cleanStages,
+    environments: isNative ? deployEnvironments(cleanStages) : environments ?? [],
     enabled: true,
     createdAt: now,
     updatedAt: now,

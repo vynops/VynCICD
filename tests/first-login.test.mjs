@@ -43,6 +43,7 @@ async function isolated(run) {
       if (name === '@/lib/user-store') return load('src', 'lib', 'user-store.ts')
       if (name === '@/lib/auth') return load('src', 'lib', 'auth.ts')
       if (name === '@/lib/pipeline-dispatch') return load('src', 'lib', 'pipeline-dispatch.ts')
+      if (name === '@/lib/clusters') return load('src', 'lib', 'clusters.ts')
       if (name === '@/lib/updater-server') return {
         loadConfig: () => ({}), updaterStatus: () => ({ enabled: false }),
         checkRelease: async () => ({ enabled: false }), approve: () => ({ job: { status: 'queued' } }),
@@ -57,7 +58,7 @@ async function isolated(run) {
         recordAuditBestEffort: (...event) => auditEvents.push(event),
       }
       if (name === '@/lib/data-store') return {
-        loadRuns: () => [{ id: 'test-run', stages: [] }], loadEnvironments: () => [],
+        loadRuns: () => [{ id: 'test-run', stages: [] }], loadEnvironments: () => [], loadClusters: () => [],
         loadPipelines: () => pipelineData.pipelines, savePipelines: value => { pipelineData.pipelines = value },
         loadRepos: () => pipelineData.repos, addRun: value => {
           const run = { ...value, id: `run-${pipelineData.runs.length + 1}` }

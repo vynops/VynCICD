@@ -633,8 +633,33 @@ Native pipelines require at least one stage.
 | `test` | Test command | `run` |
 | `build` | Build and push | `run` |
 | `scan` | Trivy image scan | `image` |
-| `deploy` | Apply Kubernetes manifest | `environment`, `clusterName`, `manifest` |
+| `deploy` | Apply Kubernetes manifest | `environment`, `manifest` |
 | `notify` | Notification step | channel configuration |
+
+### Deploy targets: clusters and environments
+
+Deploy stages never choose a cluster or namespace directly:
+
+1. **Register the cluster** under **Environments -> Clusters** with a kubeconfig
+   path on the VynCICD server (and optional context). VynCICD runs a check and
+   only saves clusters that are reachable, can create Deployments in their
+   default namespace, and are **not** cluster-admin.
+2. **Create an environment** and pick one of those registered clusters. Names
+   are unique; environments cannot point to unregistered or failing clusters.
+3. **Pick the environment** in each deploy stage (dropdown). Pipelines cannot
+   be saved or manually run when a deploy stage's environment is missing, its
+   cluster is unregistered, or the cluster failed its check. Protected
+   environments can only be run manually by admins.
+4. At run time the runner asks VynCICD for the target again
+   (`/api/runner/deploy-target`) and runs
+   `kubectl --kubeconfig <cluster kubeconfig> apply -f <manifest>`. No `-n` is
+   forced: the **manifest's `metadata.namespace` decides the namespace**
+   (falling back to the kubeconfig context's namespace). Kubernetes RBAC on the
+   cluster's service account limits which namespaces are allowed.
+
+Clusters in use by an environment, and environments in use by a pipeline,
+cannot be deleted (or renamed). Argo CD and Jenkins pipelines are unaffected:
+their target comes from the Argo CD Application or the Jenkinsfile.
 
 ### Template variables
 
@@ -1669,7 +1694,7 @@ VynCICD uses two least-privilege service accounts in `default`:
 | Account | Used for | Permissions |
 |---|---|---|
 | `vyncicd-reader` | **Settings -> Kubernetes -> Service Account Token** | ClusterRole `view` (no secrets) |
-| `vyncicd-deployer` | Runner `deploy` stages via `K8S_KUBECONFIG` / runner `KUBECONFIG` | get/list/watch/create/update/patch Deployments, Services, Jobs in `dev`, `staging`, `production` only |
+| `vyncicd-deployer` | Runner `deploy` stages via the cluster registered under **Environments -> Clusters** | get/list/watch/create/update/patch Deployments, Services, Jobs in `dev`, `staging`, `production` only |
 
 Create the deployer and a long-lived token Secret:
 

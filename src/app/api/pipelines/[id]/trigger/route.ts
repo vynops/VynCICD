@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireRole } from '@/lib/auth'
-import { loadPipelines, savePipelines, loadRepos } from '@/lib/data-store'
+import { loadPipelines, savePipelines, loadRepos, loadEnvironments } from '@/lib/data-store'
+import { deployStageProblems } from '@/lib/clusters'
 import { getSettings } from '@/lib/settings-store'
 import { startPipelineRun } from '@/lib/pipeline-dispatch'
 import { recordAuditBestEffort } from '@/lib/audit-store'
@@ -28,6 +29,23 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   if (pipeline.executionMode === 'argocd' && !pipeline.argoCdApplication?.trim()) {
     recordAuditBestEffort(auth.id, 'pipeline.run.trigger', 'failed', `pipeline=${id};reason=argocd_application_missing`, req)
     return NextResponse.json({ error: 'Configure an Argo CD application before triggering this pipeline.' }, { status: 400 })
+  }
+  if ((pipeline.executionMode ?? 'native') === 'native') {
+    const envs = loadEnvironments()
+    const problems = deployStageProblems(pipeline.stages, envs)
+    if (problems.length) {
+      recordAuditBestEffort(auth.id, 'pipeline.run.trigger', 'denied', `pipeline=${id};reason=invalid_deploy_target`, req)
+      return NextResponse.json({ error: problems.join(' '), problems }, { status: 400 })
+    }
+    const protectedEnvs = pipeline.stages
+      .filter(s => s.type === 'deploy')
+      .map(s => envs.find(e => e.name === s.environment))
+      .filter(e => e?.protected)
+      .map(e => e!.name)
+    if (protectedEnvs.length && auth.role !== 'admin') {
+      recordAuditBestEffort(auth.id, 'pipeline.run.trigger', 'denied', `pipeline=${id};reason=protected_environment`, req)
+      return NextResponse.json({ error: `Only admins can run pipelines that deploy to protected environment(s): ${Array.from(new Set(protectedEnvs)).join(', ')}.` }, { status: 403 })
+    }
   }
   const repos = loadRepos()
   const repo = repos.find(r => r.id === pipeline.repoId)

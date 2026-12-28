@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import Module, { createRequire } from 'node:module'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
@@ -408,4 +409,134 @@ test('runner clones from saved Gitea settings before env fallback and masks the 
   assert.equal(saved.redact(`fatal: unable to access '${saved.url}'`), "fatal: unable to access 'http://oauth2:***@127.0.0.1:3300/owner/repo.git'")
   assert.equal(giteaCloneSource({ giteaUrl: '', giteaToken: '' }, env, 'owner/repo').url, 'http://oauth2:env-token@env-gitea:3000/owner/repo.git')
   assert.equal(giteaCloneSource(null, {}, 'owner/repo').url, 'http://localhost:10080/owner/repo.git')
+})
+
+function clusterLib(data = {}) {
+  return loadRoute('src/lib/clusters.ts', {
+    '@/lib/data-store': {
+      loadClusters: () => data.clusters ?? [],
+      loadEnvironments: () => data.envs ?? [],
+      loadPipelines: () => data.pipelines ?? [],
+    },
+  })
+}
+
+const readyCluster = { id: 'c1', name: 'k3d-cicd', kubeconfigPath: '/k/deployer.yaml', lastCheck: { ok: true } }
+
+test('cluster check blocks cluster-admin credentials and accepts a scoped deployer', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vyncicd-kc-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const kubeconfigPath = path.join(dir, 'kubeconfig.yaml')
+  fs.writeFileSync(kubeconfigPath, 'apiVersion: v1\n')
+  const fakeKubectl = isAdmin => async args => {
+    if (args.includes('view')) return { code: 0, stdout: JSON.stringify({ 'current-context': 'ctx', clusters: [{ cluster: { server: 'https://k' } }], contexts: [{ name: 'ctx', context: { namespace: 'dev' } }] }), stderr: '' }
+    if (args.includes('version')) return { code: 0, stdout: JSON.stringify({ serverVersion: { gitVersion: 'v1.31.0' } }), stderr: '' }
+    if (args.includes('*')) return { code: isAdmin ? 0 : 1, stdout: isAdmin ? 'yes\n' : 'no\n', stderr: '' }
+    if (args.includes('deployments.apps')) {
+      assert.deepEqual(args.slice(-2), ['-n', 'dev'])
+      return { code: 0, stdout: 'yes\n', stderr: '' }
+    }
+    throw new Error(`unexpected kubectl ${args.join(' ')}`)
+  }
+  const { verifyCluster } = clusterLib()
+
+  const admin = await verifyCluster({ kubeconfigPath }, fakeKubectl(true))
+  assert.equal(admin.ok, false)
+  assert.equal(admin.clusterAdmin, true)
+
+  const scoped = await verifyCluster({ kubeconfigPath }, fakeKubectl(false))
+  assert.equal(scoped.ok, true)
+  assert.equal(scoped.version, 'v1.31.0')
+  assert.equal(scoped.defaultNamespace, 'dev')
+
+  const missing = await verifyCluster({ kubeconfigPath: path.join(dir, 'missing.yaml') }, () => { throw new Error('must not run kubectl') })
+  assert.equal(missing.ok, false)
+})
+
+test('environments may only use registered clusters that passed their check', () => {
+  const { validateEnvironment } = clusterLib()
+  const clusters = [readyCluster, { id: 'c2', name: 'broken', kubeconfigPath: '/k/b.yaml', lastCheck: { ok: false } }]
+  const envs = [{ id: 'e1', name: 'dev', clusterName: 'k3d-cicd' }]
+
+  assert.equal(validateEnvironment({ name: 'prod', clusterName: 'k3d-prod' }, envs, clusters).status, 400)
+  assert.equal(validateEnvironment({ name: 'prod', clusterName: 'broken' }, envs, clusters).status, 400)
+  assert.equal(validateEnvironment({ name: 'prod' }, envs, clusters).status, 400)
+  assert.equal(validateEnvironment({ name: 'DEV', clusterName: 'k3d-cicd' }, envs, clusters).status, 409)
+  assert.equal(validateEnvironment({ name: 'dev', clusterName: 'k3d-cicd', type: 'development' }, envs, clusters, 'e1').value.name, 'dev')
+  const ok = validateEnvironment({ name: 'prod', clusterName: 'k3d-cicd', type: 'production', k8sNamespace: 'x', variables: { a: 1 } }, envs, clusters)
+  assert.deepEqual(ok.value, { name: 'prod', type: 'production', clusterName: 'k3d-cicd', url: undefined, protected: true, requiresApproval: false, approvers: [] })
+})
+
+test('environments used by pipelines cannot be deleted', async () => {
+  let saved = false
+  const route = loadRoute('src/app/api/environments/[id]/route.ts', {
+    '@/lib/auth': { requireRole: async () => ({ id: 'admin' }) },
+    '@/lib/audit-store': { recordAuditBestEffort() {} },
+    '@/lib/data-store': {
+      loadEnvironments: () => [{ id: 'e1', name: 'dev', clusterName: 'k3d-cicd' }],
+      saveEnvironments() { saved = true },
+      loadPipelines: () => [{ id: 'p1', name: 'api CI', stages: [{ name: 'deploy', type: 'deploy', environment: 'dev' }] }],
+      loadClusters: () => [readyCluster],
+    },
+  })
+  const response = await route.DELETE(new Request('http://localhost/api/environments/e1', { method: 'DELETE' }), { params: Promise.resolve({ id: 'e1' }) })
+  assert.equal(response.status, 409)
+  assert.match((await response.json()).error, /api CI/)
+  assert.equal(saved, false)
+})
+
+test('manual trigger refuses deploy stages without a valid environment target before creating a run', async () => {
+  const pipeline = { id: 'p1', enabled: true, executionMode: 'native', stages: [{ name: 'deploy', type: 'deploy', environment: 'k3d-prod' }] }
+  const mocks = envs => ({
+    '@/lib/auth': { requireRole: async () => ({ id: 'u1', role: 'editor' }) },
+    '@/lib/audit-store': { recordAuditBestEffort() {} },
+    '@/lib/data-store': {
+      loadPipelines: () => [pipeline], savePipelines() {}, loadRepos: () => [],
+      loadEnvironments: () => envs, loadClusters: () => [readyCluster],
+      addRun() { throw new Error('must not create a run') },
+    },
+    '@/lib/settings-store': { getSettings: () => ({}) },
+    '@/lib/pipeline-dispatch': { startPipelineRun() { throw new Error('must not start a run') } },
+  })
+  const call = route => route.POST(new Request('http://localhost/api/pipelines/p1/trigger', { method: 'POST' }), { params: Promise.resolve({ id: 'p1' }) })
+
+  const missing = await call(loadRoute('src/app/api/pipelines/[id]/trigger/route.ts', mocks([])))
+  assert.equal(missing.status, 400)
+  assert.match((await missing.json()).error, /Environment "k3d-prod" does not exist/)
+
+  const unregistered = await call(loadRoute('src/app/api/pipelines/[id]/trigger/route.ts', mocks([{ name: 'k3d-prod', clusterName: 'k3d-prod' }])))
+  assert.equal(unregistered.status, 400)
+  assert.match((await unregistered.json()).error, /not registered/)
+
+  const protectedEnv = await call(loadRoute('src/app/api/pipelines/[id]/trigger/route.ts', mocks([{ name: 'k3d-prod', clusterName: 'k3d-cicd', protected: true }])))
+  assert.equal(protectedEnv.status, 403)
+})
+
+test('runner deploy stage uses the environment cluster and never forces a namespace', async t => {
+  const { executeDeployStage } = await import('../src/agent/deploy-stage.mjs')
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vyncicd-deploy-'))
+  t.after(() => fs.rmSync(workDir, { recursive: true, force: true }))
+  const calls = []
+  const lines = []
+  const base = {
+    run: { environment: undefined }, workDir, env: { K8S_IMAGE: 'img:1' }, timeoutMs: 1000,
+    onLines: l => lines.push(...l), resolveTemplate: (s, env) => s.replace('${K8S_IMAGE}', env.K8S_IMAGE),
+    runCommand: async (cmd, args, opts) => { calls.push({ cmd, args, env: opts.env }); return { exitCode: 0, durationMs: 5 } },
+  }
+
+  const blocked = await executeDeployStage({ ...base, stage: { name: 'deploy', environment: 'k3d-prod', manifest: 'x' }, resolveTarget: async () => ({ ok: false, reason: 'cluster missing' }) })
+  assert.equal(blocked.exitCode, 1)
+  assert.equal(calls.length, 0)
+  assert.match(lines.join('\n'), /blocked: cluster missing/)
+
+  const done = await executeDeployStage({
+    ...base,
+    stage: { name: 'deploy', environment: 'dev', manifest: 'image: ${K8S_IMAGE}' },
+    resolveTarget: async env => ({ ok: true, environment: env, cluster: 'k3d-cicd', kubeconfigPath: '/k/deployer.yaml', context: 'ctx', url: '', variables: {} }),
+  })
+  assert.equal(done.exitCode, 0)
+  assert.deepEqual(calls[0].args, ['--kubeconfig', '/k/deployer.yaml', '--context', 'ctx', 'apply', '-f', path.join(workDir, 'deploy.yaml')])
+  assert.equal(calls[0].env.DEPLOY_CLUSTER, 'k3d-cicd')
+  assert.equal(calls[0].env.KUBECONFIG, '/k/deployer.yaml')
+  assert.equal(fs.readFileSync(path.join(workDir, 'deploy.yaml'), 'utf8'), 'image: img:1')
 })

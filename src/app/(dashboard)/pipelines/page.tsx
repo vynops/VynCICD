@@ -49,14 +49,7 @@ function PipelinesPageContent() {
   const { repoId: queryRepoId, pipelineId: queryPipelineId } = pipelinePageFilters(searchParams)
   const { data: pipelines, error: pipelinesError, mutate } = useSWR<Pipeline[]>('/api/pipelines', fetchList, { refreshInterval: 15000 })
   const { data: repos = [], error: reposError } = useSWR<Repository[]>('/api/repositories', fetchList)
-  const { data: environments = [], error: environmentsError } = useSWR<Environment[]>('/api/environments', fetchList)
-
-  // Unique cluster names from environment records
-  const clusterNames = Array.from(new Set(
-    environments
-      .map(e => e.clusterName || (e.variables as Record<string, string> | undefined)?.['CLUSTER'])
-      .filter(Boolean) as string[]
-  ))
+  const { data: environments = [], error: environmentsError } = useSWR<(Environment & { deployReady?: boolean; deployProblem?: string })[]>('/api/environments', fetchList)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [repositoryFilter, setRepositoryFilter] = useState<string | null>(null)
   const [pendingRepoSelection, setPendingRepoSelection] = useState<string | null>(null)
@@ -121,7 +114,20 @@ function PipelinesPageContent() {
     setStages(prev => prev.filter((_, idx) => idx !== i))
   }
 
+  function deployStageError(): string | null {
+    if (form.executionMode !== 'native') return null
+    for (const s of stages.filter(st => st.type === 'deploy')) {
+      const env = environments.find(e => e.name === s.environment)
+      if (!s.environment) return `Deploy stage "${s.name || 'unnamed'}" must target an environment.`
+      if (!env) return `Deploy stage "${s.name}": environment "${s.environment}" does not exist.`
+      if (env.deployReady === false) return `Deploy stage "${s.name}": ${env.deployProblem}`
+    }
+    return null
+  }
+
   async function createPipeline() {
+    const stageProblem = deployStageError()
+    if (stageProblem) { setError(stageProblem); return }
     if (!form.name.trim() || !form.repoId || !form.branch.trim()) {
       setError('Name, repository and branch are required.')
       return
@@ -171,6 +177,8 @@ function PipelinesPageContent() {
   }
 
   async function savePipeline() {
+    const stageProblem = deployStageError()
+    if (stageProblem) { setError(stageProblem); return }
     if (!form.name.trim() || !form.repoId || !form.branch.trim()) {
       setError('Name, repository and branch are required.')
       return
@@ -540,24 +548,32 @@ function PipelinesPageContent() {
                         />
                       )}
 
-                      {stage.type === 'deploy' && (
+                      {stage.type === 'deploy' && (() => {
+                        const target = environments.find(e => e.name === stage.environment)
+                        return (
                         <div className="space-y-2">
-                          <input
-                            className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white placeholder-slate-600 focus:outline-none focus:border-emerald-500"
-                            placeholder="environment (e.g. staging)"
-                            value={stage.environment ?? ''}
-                            onChange={e => updateStage(i, { environment: e.target.value })}
-                          />
                           <select
                             className="w-full bg-slate-800 border border-emerald-700/50 rounded-lg px-2 py-1 text-xs text-emerald-300 focus:outline-none focus:border-emerald-500"
-                            value={stage.clusterName ?? ''}
-                            onChange={e => updateStage(i, { clusterName: e.target.value || undefined })}
+                            value={stage.environment ?? ''}
+                            onChange={e => updateStage(i, { environment: e.target.value || undefined })}
                           >
-                            <option value="">— cluster (uses environment default) —</option>
-                            {clusterNames.map(c => (
-                              <option key={c} value={c}>{c}</option>
+                            <option value="">— select environment —</option>
+                            {environments.map(env => (
+                              <option key={env.id} value={env.name} disabled={env.deployReady === false}>
+                                {env.name} → {env.clusterName ?? 'no cluster'}{env.protected ? ' (protected)' : ''}{env.deployReady === false ? ' — not deployable' : ''}
+                              </option>
                             ))}
+                            {stage.environment && !target && <option value={stage.environment} disabled>{stage.environment} (not found)</option>}
                           </select>
+                          <p className={cn('text-[10px]', target?.deployReady ? 'text-slate-500' : 'text-amber-400')}>
+                            {!stage.environment
+                              ? 'A deploy stage must target an environment; its cluster is used, the manifest sets the namespace.'
+                              : !target
+                                ? `Environment "${stage.environment}" does not exist — create it under Environments or pick another.`
+                                : target.deployReady
+                                  ? `Deploys to cluster ${target.clusterName}; namespace comes from the manifest.`
+                                  : target.deployProblem}
+                          </p>
                           <textarea
                             className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-xs text-slate-300 font-mono placeholder-slate-600 focus:outline-none focus:border-emerald-500 resize-none"
                             rows={4}
@@ -566,7 +582,8 @@ function PipelinesPageContent() {
                             onChange={e => updateStage(i, { manifest: e.target.value })}
                           />
                         </div>
-                      )}
+                        )
+                      })()}
                     </div>
                   ))}
                 </div>
