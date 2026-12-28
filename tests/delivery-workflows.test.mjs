@@ -248,6 +248,25 @@ test('successful Jenkins runs without a target environment are not deployments',
   assert.equal(added, 0)
 })
 
+test('Jenkins build and console requests use the configured Jenkins origin', async () => {
+  const jenkins = loadRoute('src/lib/jenkins.ts', {
+    '@/lib/settings-store': { getSettings: () => ({ jenkinsUrl: 'http://127.0.0.1:8080/', jenkinsUsername: 'u', jenkinsApiToken: 't' }) },
+  })
+  const calls = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async url => {
+    calls.push(String(url))
+    return new Response(String(url).endsWith('/consoleText') ? 'log' : '{"building":false,"result":"SUCCESS"}', { status: 200 })
+  }
+  try {
+    await jenkins.getJenkinsBuild('http://203.0.113.10:8080/job/demo/6/')
+    await jenkins.getJenkinsConsole('http://203.0.113.10:8080/job/demo/6/')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+  assert.deepEqual(calls, ['http://127.0.0.1:8080/job/demo/6/api/json', 'http://127.0.0.1:8080/job/demo/6/consoleText'])
+})
+
 test('external trigger failure returns a failed run instead of a success response', async () => {
   const pipeline = {
     id: 'pipeline-a',

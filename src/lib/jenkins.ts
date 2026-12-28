@@ -19,13 +19,21 @@ function config() {
   }
 }
 
+// Jenkins returns absolute URLs built from its own "Jenkins URL" setting, which may
+// not be reachable from this server. Always call the configured base URL instead,
+// keeping only the path, so credentials are never sent to another host.
+function toConfiguredOrigin(url: string, baseUrl: string) {
+  const target = new URL(url)
+  return `${new URL(baseUrl).origin}${target.pathname}${target.search}`
+}
+
 async function request(path: string, init: RequestInit = {}) {
   const c = config()
   const headers = new Headers(init.headers)
   headers.set('Authorization', c.auth)
   headers.set('Accept', 'application/json')
   const target = path.startsWith('http://') || path.startsWith('https://')
-    ? path
+    ? toConfiguredOrigin(path, c.baseUrl)
     : `${c.baseUrl}/${path.replace(/^\//, '')}`
   const requestInit: RequestInit = {
     ...init,
@@ -86,7 +94,7 @@ export async function getJenkinsBuild(buildUrl: string): Promise<JenkinsBuildSta
 
 export async function getJenkinsConsole(buildUrl: string) {
   const c = config()
-  const response = await fetch(`${buildUrl.replace(/\/$/, '')}/consoleText`, {
+  const response = await fetch(`${toConfiguredOrigin(buildUrl, c.baseUrl).replace(/\/$/, '')}/consoleText`, {
     headers: { Authorization: c.auth },
     signal: AbortSignal.timeout(10000),
   })
