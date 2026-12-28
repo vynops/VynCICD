@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import { requireRole } from '@/lib/auth'
 import { getArgoApplication } from '@/lib/argocd'
 import { loadRuns, updateRun, loadPipelines, savePipelines } from '@/lib/data-store'
+import { recordExternalDeployment } from '@/lib/external-deployment'
+import { recordAuditBestEffort } from '@/lib/audit-store'
 
 function syncPipelineStatus(runId: string, status: string) {
   const run = loadRuns().find(item => item.id === runId)
@@ -42,6 +44,14 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     }
     const updated = updateRun(id, patch)
     syncPipelineStatus(id, status)
+    if (status === 'success') {
+      const namespace = app.spec?.destination?.namespace
+      try {
+        const deployment = recordExternalDeployment(id, { fallbackEnvironment: namespace, k8sNamespace: namespace })
+        if (deployment) recordAuditBestEffort('argocd', 'deployment.complete', 'succeeded',
+          `deployment=${deployment.id};run=${id};environment=${deployment.environment}`, req)
+      } catch { /* non-fatal */ }
+    }
     return NextResponse.json({ run: updated ?? run, application: app })
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : 'Argo CD polling failed.' }, { status: 502 })

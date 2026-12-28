@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import { requireRole } from '@/lib/auth'
 import { getJenkinsBuild, getJenkinsConsole, getJenkinsQueue } from '@/lib/jenkins'
 import { loadRuns, updateRun, loadPipelines, savePipelines } from '@/lib/data-store'
+import { recordExternalDeployment } from '@/lib/external-deployment'
+import { recordAuditBestEffort } from '@/lib/audit-store'
 
 function syncPipelineStatus(runId: string, status: string) {
   const runs = loadRuns()
@@ -46,6 +48,13 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
         durationMs: current.startedAt ? new Date(finishedAt).getTime() - new Date(current.startedAt).getTime() : undefined,
       })
       syncPipelineStatus(id, build.result === 'SUCCESS' ? 'success' : build.result === 'ABORTED' ? 'cancelled' : 'failed')
+      if (build.result === 'SUCCESS') {
+        try {
+          const deployment = recordExternalDeployment(id)
+          if (deployment) recordAuditBestEffort('jenkins', 'deployment.complete', 'succeeded',
+            `deployment=${deployment.id};run=${id};environment=${deployment.environment}`, req)
+        } catch { /* non-fatal */ }
+      }
     }
   }
 

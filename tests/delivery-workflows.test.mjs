@@ -199,6 +199,54 @@ test('incomplete Argo records report a configuration conflict without changing h
   }
 })
 
+test('successful Argo CD polls record one deployment per run', async () => {
+  const run = { id: 'run-a', pipelineId: 'pipe-a', pipelineName: 'argo', repoFullName: 'team/repo', commit: 'abcdef123', author: 'dev', executionMode: 'argocd', status: 'running', argoCdApplication: 'app-a', durationMs: 5 }
+  const deployments = []
+  const route = loadRoute('src/app/api/runs/[id]/argocd/route.ts', {
+    '@/lib/auth': { requireRole: async () => ({}) },
+    '@/lib/audit-store': { recordAuditBestEffort() {} },
+    '@/lib/data-store': {
+      loadRuns: () => [run],
+      updateRun: (_id, patch) => Object.assign(run, patch),
+      loadPipelines: () => [{ id: 'pipe-a', environments: [] }],
+      savePipelines() {},
+      loadDeployments: () => deployments,
+      addDeployment: data => { deployments.unshift(data); return { ...data, id: 'dep-1' } },
+    },
+    '@/lib/argocd': { getArgoApplication: async () => ({ spec: { destination: { namespace: 'staging' } }, status: { sync: { status: 'Synced' }, health: { status: 'Healthy' } } }) },
+  })
+  for (let i = 0; i < 2; i++) {
+    const response = await route.GET(new Request('http://localhost/api/runs/run-a/argocd'), { params: Promise.resolve({ id: 'run-a' }) })
+    assert.equal(response.status, 200)
+  }
+  assert.equal(deployments.length, 1)
+  assert.equal(deployments[0].environment, 'staging')
+  assert.equal(deployments[0].k8sNamespace, 'staging')
+  assert.equal(deployments[0].version, 'abcdef1')
+})
+
+test('successful Jenkins runs without a target environment are not deployments', async () => {
+  const run = { id: 'run-j', pipelineId: 'pipe-j', status: 'running', executionMode: 'jenkinsfile', jenkinsBuildUrl: 'http://jenkins/job/x/1/', startedAt: new Date().toISOString() }
+  let added = 0
+  const route = loadRoute('src/app/api/runs/[id]/jenkins/route.ts', {
+    '@/lib/auth': { requireRole: async () => ({}) },
+    '@/lib/audit-store': { recordAuditBestEffort() {} },
+    '@/lib/data-store': {
+      loadRuns: () => [run],
+      updateRun: (_id, patch) => Object.assign(run, patch),
+      loadPipelines: () => [{ id: 'pipe-j', environments: [] }],
+      savePipelines() {},
+      loadDeployments: () => [],
+      addDeployment() { added++ },
+    },
+    '@/lib/jenkins': { getJenkinsBuild: async () => ({ building: false, result: 'SUCCESS', number: 1, url: run.jenkinsBuildUrl }), getJenkinsConsole: async () => '', getJenkinsQueue() {} },
+  })
+  const response = await route.GET(new Request('http://localhost/api/runs/run-j/jenkins'), { params: Promise.resolve({ id: 'run-j' }) })
+  assert.equal(response.status, 200)
+  assert.equal(run.status, 'success')
+  assert.equal(added, 0)
+})
+
 test('external trigger failure returns a failed run instead of a success response', async () => {
   const pipeline = {
     id: 'pipeline-a',
