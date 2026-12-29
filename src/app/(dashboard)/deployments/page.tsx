@@ -7,6 +7,7 @@ import { Rocket, RotateCcw, CheckCircle, XCircle, AlertTriangle, Filter, Downloa
 import { timeAgo, duration, cn, exportCsv } from '@/lib/utils'
 import { fetchJson, fetchList } from '@/lib/fetch-json'
 import type { Deployment, Environment } from '@/lib/data-store'
+import ProgressiveDetail, { strategySummary } from '@/components/deployments/ProgressiveDetail'
 
 const STATUS_MAP: Record<string, { label: string; color: string }> = {
   healthy:     { label: 'Healthy',     color: 'text-emerald-400 bg-emerald-500/10 border-emerald-500/20' },
@@ -138,7 +139,7 @@ function DeploymentsPageContent() {
           ))}
         </div>
         <button
-          onClick={() => exportCsv(filtered.map(d => ({ repo: d.repoFullName, env: d.environment, version: d.version, commit: d.commit, tool: d.deployTool ?? 'kubectl', image: d.imageDigests?.[0] ?? d.image ?? '', status: d.status, deployedBy: d.author, deployedAt: d.deployedAt })), 'deployments.csv')}
+          onClick={() => exportCsv(filtered.map(d => ({ repo: d.repoFullName, env: d.environment, version: d.version, commit: d.commit, tool: d.deployTool ?? 'kubectl', strategy: d.strategy ?? 'rolling', image: d.imageDigests?.[0] ?? d.image ?? '', status: d.status, deployedBy: d.author, deployedAt: d.deployedAt })), 'deployments.csv')}
           className="ml-auto flex items-center gap-1.5 text-[10px] font-medium text-slate-500 hover:text-white px-3 py-2 rounded-lg border border-slate-800 hover:border-slate-700 transition-colors"
         >
           <Download className="w-3 h-3" /> Export
@@ -181,7 +182,7 @@ function DeploymentsPageContent() {
                       </td>
                       <td className="px-4 py-3 hidden sm:table-cell">
                         <div className="font-mono text-white">{dep.version}</div>
-                        <div className="text-[10px] text-slate-500 font-mono">{dep.deployTool ?? 'kubectl'}{shortDigest(dep.imageDigests?.[0] ?? dep.image) ? ` · ${shortDigest(dep.imageDigests?.[0] ?? dep.image)}` : ''}{dep.origin && dep.origin !== 'deploy' ? ` · ${dep.origin}` : ''}</div>
+                        <div className="text-[10px] text-slate-500 font-mono">{dep.deployTool ?? 'kubectl'}{shortDigest(dep.imageDigests?.[0] ?? dep.image) ? ` · ${shortDigest(dep.imageDigests?.[0] ?? dep.image)}` : ''}{dep.origin && dep.origin !== 'deploy' ? ` · ${dep.origin}` : ''}{strategySummary(dep) ? ` · ${strategySummary(dep)}` : ''}</div>
                       </td>
                       <td className="px-4 py-3 hidden md:table-cell text-slate-400">{dep.author}</td>
                       <td className="px-4 py-3 hidden lg:table-cell">
@@ -245,6 +246,7 @@ function DeploymentsPageContent() {
                               <div className="text-[10px] text-slate-500 mb-0.5">Run</div>
                               <a href={deploymentRunHref(dep)} className="font-mono text-emerald-400 hover:text-emerald-300 underline truncate">{dep.runId}</a>
                             </div>
+                            {dep.progressive && <ProgressiveDetail progressive={dep.progressive} />}
                             {dep.rollbackReason && (
                               <div className="col-span-full">
                                 <div className="text-[10px] text-slate-500 mb-0.5">Rollback Reason</div>

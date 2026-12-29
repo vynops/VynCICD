@@ -12,6 +12,7 @@ import type { PipelineTarget } from '@/lib/pipeline-target'
 import SecretsPanel from '@/components/SecretsPanel'
 import { EMPTY_ENGINE_FORM, PipelineDefinitionFields, type EngineFormState } from '@/components/PipelineDefinitionFields'
 import PipelineEventsFields, { eventsFormFromPipeline, eventsFormToBody, type PipelineEventsForm } from '@/components/pipelines/PipelineEventsFields'
+import DeployStrategyFields from '@/components/pipelines/DeployStrategyFields'
 
 const STAGE_TYPES = ['run', 'test', 'build', 'scan', 'deploy', 'notify'] as const
 const STAGE_INPUT = 'w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white font-mono placeholder-slate-600 focus:outline-none focus:border-emerald-500'
@@ -763,7 +764,10 @@ function PipelinesPageContent() {
                           <select
                             className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white focus:outline-none focus:border-emerald-500"
                             value={stage.deployTool ?? 'kubectl'}
-                            onChange={e => updateStage(i, { deployTool: e.target.value === 'kubectl' ? undefined : e.target.value as DeployTool })}
+                            onChange={e => updateStage(i, {
+                              deployTool: e.target.value === 'kubectl' ? undefined : e.target.value as DeployTool,
+                              ...(e.target.value !== 'kubectl' ? { strategy: undefined, blueGreen: undefined, canary: undefined } : {}),
+                            })}
                           >
                             <option value="kubectl">kubectl — apply the inline manifest</option>
                             <option value="helm">helm — upgrade --install a chart</option>
@@ -790,6 +794,7 @@ function PipelinesPageContent() {
                               <p className="text-[10px] text-slate-500">Applied with <code>kubectl apply -k</code>; <code>{'{{env}}'}</code> becomes the environment name. Promotions and rollbacks pin the recorded image digests.</p>
                             </>
                           )}
+                          <DeployStrategyFields stage={stage} onChange={patch => updateStage(i, patch)} />
                         </div>
                         )
                       })()}

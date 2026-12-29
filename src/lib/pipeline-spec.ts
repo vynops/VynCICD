@@ -2,6 +2,7 @@ import { isMap, isScalar, isSeq, LineCounter, parseDocument, type Pair, type YAM
 import type { DeployStageFields, PipelineStage, StageExecutor } from '@/lib/data-store'
 import { findCycle } from '@/lib/stage-graph'
 import { deployDefinitionProblems, normalizeDeployFields } from '@/lib/deploy-spec'
+import { STRATEGY_KEYS } from '@/lib/deploy-strategy'
 
 // Pipeline-as-code: parse and validate a repository pipeline file (default .vyncicd.yml) into stages.
 // Pure (no fs/network) so the server, the validate API and tests share one implementation.
@@ -16,8 +17,10 @@ export const LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/
 const TOP_KEYS = ['version', 'runsOn', 'executor', 'stages'] as const
 const STAGE_KEYS = ['name', 'type', 'run', 'image', 'manifest', 'environment', 'allowFailure', 'timeoutMinutes',
   'retryCount', 'needs', 'artifacts', 'cache', 'reports', 'runsOn', 'executor',
-  'deployTool', 'chart', 'chartVersion', 'release', 'namespace', 'valuesFiles', 'set', 'helmTimeout', 'overlay'] as const
-const DEPLOY_KEYS = ['deployTool', 'chart', 'chartVersion', 'release', 'namespace', 'valuesFiles', 'set', 'helmTimeout', 'overlay'] as const
+  'deployTool', 'chart', 'chartVersion', 'release', 'namespace', 'valuesFiles', 'set', 'helmTimeout', 'overlay',
+  ...STRATEGY_KEYS] as const
+const DEPLOY_KEYS = ['deployTool', 'chart', 'chartVersion', 'release', 'namespace', 'valuesFiles', 'set', 'helmTimeout', 'overlay',
+  ...STRATEGY_KEYS] as const
 
 export interface SpecError { line?: number; message: string }
 
