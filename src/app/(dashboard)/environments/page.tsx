@@ -6,6 +6,7 @@ import { Layers, Lock, Plus, Trash2, X, Loader2, ExternalLink, Server, RefreshCw
 import { timeAgo, cn } from '@/lib/utils'
 import { fetchList } from '@/lib/fetch-json'
 import type { Cluster, Environment, EnvType } from '@/lib/data-store'
+import SecretsPanel from '@/components/SecretsPanel'
 
 type EnvironmentView = Environment & { deployReady?: boolean; deployProblem?: string }
 type ClusterView = Cluster & { ready: boolean }
@@ -113,7 +114,7 @@ function EnvModal({ env, clusters, onClose, onSave }: { env?: Environment; clust
           </label>
           <label className="flex items-center gap-3 cursor-pointer">
             <input type="checkbox" checked={requiresApproval} onChange={e => setRequiresApproval(e.target.checked)} className="w-4 h-4 rounded border-slate-700 bg-slate-900 text-emerald-500 focus:ring-emerald-500/30" />
-            <span className="text-xs text-slate-300">Require manual approval before deploy <span className="text-slate-600">(recorded; approval gate not enforced yet)</span></span>
+            <span className="text-xs text-slate-300">Require manual approval before deploy <span className="text-slate-600">(deploy stages wait on the Runs page until an approver decides; with no approvers listed, any admin can decide)</span></span>
           </label>
           {requiresApproval && (
             <div>
@@ -313,6 +314,9 @@ export default function EnvironmentsPage() {
                 View deployments
               </a>
               <div className="text-slate-600">Created {timeAgo(env.createdAt)}</div>
+              <div className="pt-2 border-t border-slate-800/60">
+                <SecretsPanel scope="environment" scopeId={env.name} hint="Injected into deploy stages that target this environment. Admins only." />
+              </div>
             </div>
           </div>
         ))}

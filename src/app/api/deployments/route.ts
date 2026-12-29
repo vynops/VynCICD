@@ -1,12 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { runnerTokenValid } from '@/lib/server-secrets'
 import { requireRole } from '@/lib/auth'
 import { loadDeployments, addDeployment } from '@/lib/data-store'
 import { recordAuditBestEffort } from '@/lib/audit-store'
 
-const RUNNER_SECRET = process.env.RUNNER_SECRET ?? process.env.VYNCICD_SECRET ?? ''
 function authRunner(req: NextRequest): boolean {
-  const token = req.headers.get('x-runner-token') ?? ''
-  return Boolean(RUNNER_SECRET) && token === RUNNER_SECRET
+  return runnerTokenValid(req.headers.get('x-runner-token'))
 }
 
 export async function GET(req: NextRequest) {

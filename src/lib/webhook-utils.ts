@@ -54,6 +54,7 @@ export async function processWebhookPush(payload: PushPayload, req?: Request): P
       repoFullName: fullName,
       branch,
       commit: commit.slice(0, 8),
+      ...(/^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(commit) ? { commitSha: commit } : {}),
       commitMessage: commitMessage.slice(0, 200),
       author,
       authorEmail,

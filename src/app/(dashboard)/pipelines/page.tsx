@@ -9,6 +9,7 @@ import { fetchJson, fetchList } from '@/lib/fetch-json'
 import type { Pipeline, Repository, PipelineStage } from '@/lib/data-store'
 import type { Environment } from '@/lib/data-store'
 import type { PipelineTarget } from '@/lib/pipeline-target'
+import SecretsPanel from '@/components/SecretsPanel'
 
 const STAGE_TYPES = ['run', 'test', 'build', 'scan', 'deploy', 'notify'] as const
 
@@ -28,6 +29,7 @@ const STATUS_COLOR: Record<string, string> = {
   running:   'text-blue-400 bg-blue-500/10 border-blue-500/20',
   pending:   'text-slate-400 bg-slate-500/10 border-slate-700/30',
   cancelled: 'text-slate-500 bg-slate-800/40 border-slate-700/30',
+  awaiting_approval: 'text-amber-400 bg-amber-500/10 border-amber-500/20',
 }
 
 const TRIGGER_LABEL: Record<string, string> = {
@@ -148,7 +150,7 @@ function PipelinesPageContent() {
   // New pipeline modal state
   const [showModal, setShowModal] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
-  const [form, setForm] = useState({ name: '', repoId: '', branch: 'main', executionMode: 'native' as 'native' | 'jenkinsfile' | 'argocd', jenkinsJob: '', jenkinsfilePath: 'Jenkinsfile', jenkinsParameters: '', argoCdApplication: '', argoCdProject: 'vyncicd-test' })
+  const [form, setForm] = useState({ name: '', repoId: '', branch: 'main', schedule: '', executionMode: 'native' as 'native' | 'jenkinsfile' | 'argocd', jenkinsJob: '', jenkinsfilePath: 'Jenkinsfile', jenkinsParameters: '', argoCdApplication: '', argoCdProject: 'vyncicd-test' })
   const [stages, setStages] = useState<PipelineStage[]>([
     { ...STAGE_DEFAULTS.lint } as PipelineStage,
     { ...STAGE_DEFAULTS.test } as PipelineStage,
@@ -161,7 +163,7 @@ function PipelinesPageContent() {
 
   function openModal() {
     setEditingId(null)
-    setForm({ name: '', repoId: repos[0]?.id ?? '', branch: 'main', executionMode: 'native', jenkinsJob: '', jenkinsfilePath: 'Jenkinsfile', jenkinsParameters: '', argoCdApplication: '', argoCdProject: 'vyncicd-test' })
+    setForm({ name: '', repoId: repos[0]?.id ?? '', branch: 'main', schedule: '', executionMode: 'native', jenkinsJob: '', jenkinsfilePath: 'Jenkinsfile', jenkinsParameters: '', argoCdApplication: '', argoCdProject: 'vyncicd-test' })
     setStages([
       { ...STAGE_DEFAULTS.lint } as PipelineStage,
       { ...STAGE_DEFAULTS.test } as PipelineStage,
@@ -219,6 +221,7 @@ function PipelinesPageContent() {
           repoId: form.repoId,
           branch: form.branch.trim(),
           triggerOn: ['push'],
+          schedule: form.schedule.trim(),
           executionMode: form.executionMode,
           jenkinsJob: form.executionMode === 'jenkinsfile' ? form.jenkinsJob.trim() : undefined,
           jenkinsfilePath: form.executionMode === 'jenkinsfile' ? form.jenkinsfilePath.trim() || 'Jenkinsfile' : undefined,
@@ -241,7 +244,7 @@ function PipelinesPageContent() {
 
   function openEditModal(p: Pipeline) {
     setEditingId(p.id)
-    setForm({ name: p.name, repoId: p.repoId, branch: p.branch, executionMode: p.executionMode ?? 'native', jenkinsJob: p.jenkinsJob ?? '', jenkinsfilePath: p.jenkinsfilePath ?? 'Jenkinsfile', jenkinsParameters: Object.entries(p.jenkinsParameters ?? {}).map(([key, value]) => `${key}=${value}`).join('\n'), argoCdApplication: p.argoCdApplication ?? '', argoCdProject: p.argoCdProject ?? 'vyncicd-test' })
+    setForm({ name: p.name, repoId: p.repoId, branch: p.branch, schedule: p.schedule ?? '', executionMode: p.executionMode ?? 'native', jenkinsJob: p.jenkinsJob ?? '', jenkinsfilePath: p.jenkinsfilePath ?? 'Jenkinsfile', jenkinsParameters: Object.entries(p.jenkinsParameters ?? {}).map(([key, value]) => `${key}=${value}`).join('\n'), argoCdApplication: p.argoCdApplication ?? '', argoCdProject: p.argoCdProject ?? 'vyncicd-test' })
     setStages(p.stages.map(s => ({ ...s })))
     setError('')
     setShowModal(true)
@@ -269,6 +272,7 @@ function PipelinesPageContent() {
           name: form.name.trim(),
           repoId: form.repoId,
           branch: form.branch.trim(),
+          schedule: form.schedule.trim(),
           executionMode: form.executionMode,
           jenkinsJob: form.executionMode === 'jenkinsfile' ? form.jenkinsJob.trim() : undefined,
           jenkinsfilePath: form.executionMode === 'jenkinsfile' ? form.jenkinsfilePath.trim() || 'Jenkinsfile' : undefined,
@@ -471,6 +475,12 @@ function PipelinesPageContent() {
 
               <DeployTargetPanel pipelineId={selected.id} />
 
+              {(selected.executionMode ?? 'native') === 'native' && (
+                <div className="mb-5 bg-slate-900/50 rounded-lg p-3">
+                  <SecretsPanel scope="pipeline" scopeId={selected.id} hint="Injected as environment variables into every stage and masked in logs. Editors and admins." />
+                </div>
+              )}
+
               {/* Config */}
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                 {[
@@ -543,6 +553,15 @@ function PipelinesPageContent() {
                     placeholder="main"
                     value={form.branch}
                     onChange={e => setForm(f => ({ ...f, branch: e.target.value }))}
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Schedule (cron, settings timezone, default UTC)</label>
+                  <input
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white font-mono placeholder-slate-600 focus:outline-none focus:border-emerald-500"
+                    placeholder="0 2 * * 1-5  (empty = not scheduled)"
+                    value={form.schedule}
+                    onChange={e => setForm(f => ({ ...f, schedule: e.target.value }))}
                   />
                 </div>
               </div>

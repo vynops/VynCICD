@@ -76,6 +76,9 @@ export interface AppSettings {
   defaultRefreshInterval: number
   timezone: string
   productionBranch: string
+  // Git commit status reporting
+  commitStatusEnabled: boolean
+  publicUrl: string
 }
 
 const DEFAULTS: AppSettings = {
@@ -140,6 +143,8 @@ const DEFAULTS: AppSettings = {
   defaultRefreshInterval: 30,
   timezone: 'UTC',
   productionBranch: 'main',
+  commitStatusEnabled: true,
+  publicUrl: process.env.VYNCICD_PUBLIC_URL ?? '',
 }
 
 const DATA_DIR = path.join(process.cwd(), 'data')
@@ -161,7 +166,7 @@ const ENV_SEEDED: ReadonlyArray<keyof AppSettings> = [
   'registryUrl',
   'slackWebhookUrl', 'teamsWebhookUrl', 'customWebhookUrl',
   'smtpHost', 'smtpUser', 'smtpPassword', 'smtpFrom',
-  'groqApiKey', 'aiApiKey',
+  'groqApiKey', 'aiApiKey', 'publicUrl',
 ]
 
 export function getSettings(): AppSettings {

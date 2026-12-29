@@ -1,15 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { loadRuns, updateRun, savePipelines, loadPipelines, addDeployment, type PipelineRunStatus } from '@/lib/data-store'
+import { runnerTokenValid } from '@/lib/server-secrets'
+import { loadRuns, updateRun, savePipelines, loadPipelines, addDeployment, loadEnvironments, type PipelineRunStatus } from '@/lib/data-store'
+import { approvalReason, gateSatisfied, pendingApproval, stageApprovers, stageUpdateProblem } from '@/lib/approvals'
 import { createIncident, loadIncidents } from '@/lib/oncall-store'
 import { getSettings } from '@/lib/settings-store'
 import { notifyBuildFailed, notifyBuildSucceeded, notifyDeployFailed, notifyIncidentOpened } from '@/lib/notifier'
 import { recordAuditBestEffort } from '@/lib/audit-store'
 
-const RUNNER_SECRET = process.env.RUNNER_SECRET ?? process.env.VYNCICD_SECRET ?? ''
-
 function authRunner(req: NextRequest): boolean {
-  const token = req.headers.get('x-runner-token') ?? ''
-  return Boolean(RUNNER_SECRET) && token === RUNNER_SECRET
+  return runnerTokenValid(req.headers.get('x-runner-token'))
 }
 
 interface StageUpdate {
@@ -65,6 +64,43 @@ export async function POST(
   if (stageIdx === -1) {
     recordAuditBestEffort('runner', 'pipeline.run.stage', 'failed', `run=${id};reason=stage_not_found`, req)
     return NextResponse.json({ error: 'stage not found' }, { status: 404 })
+  }
+
+  const environments = loadEnvironments()
+  const target = run.stages[stageIdx]
+  if (body.status === 'running' && target.approval?.status === 'rejected') {
+    return NextResponse.json({ error: 'Stage approval was rejected.', code: 'approval_rejected' }, { status: 409 })
+  }
+  // A gated stage can only finish after approval.
+  if (['success', 'failed', 'cancelled'].includes(body.status) && !gateSatisfied(target, run.trigger, environments)) {
+    recordAuditBestEffort('runner', 'pipeline.run.stage', 'denied', `run=${id};stage=${body.stage};reason=approval_required`, req)
+    return NextResponse.json({ error: 'Stage requires approval before it can finish.', code: 'approval_required' }, { status: 409 })
+  }
+  // Stages advance in order through legal transitions, so a gate cannot be skipped or jumped.
+  const problem = stageUpdateProblem(run, stageIdx, body.status, environments)
+  if (problem) {
+    recordAuditBestEffort('runner', 'pipeline.run.stage', 'denied', `run=${id};stage=${body.stage};status=${body.status};reason=${problem}`, req)
+    const code = run.status === 'awaiting_approval' ? 'approval_required' : problem
+    return NextResponse.json({ error: `Stage update rejected: ${problem.replace(/_/g, ' ')}.`, code }, { status: 409 })
+  }
+
+  if (body.status === 'running' && target.approval?.status !== 'approved') {
+    const reason = approvalReason(target, run.trigger, environments)
+    if (reason) {
+      if (target.approval?.status !== 'pending') {
+        run.stages[stageIdx] = {
+          ...target,
+          status: 'pending',
+          approval: pendingApproval(reason, stageApprovers(target, environments)),
+        }
+        updateRun(id, { stages: run.stages, status: 'awaiting_approval' })
+        recordAuditBestEffort('runner', 'pipeline.run.approval_requested', 'pending',
+          `pipeline=${run.pipelineId};run=${id};stage=${body.stage};environment=${target.environment ?? 'none'}`, req)
+      } else {
+        updateRun(id, { status: 'awaiting_approval' })
+      }
+      return NextResponse.json({ error: reason, code: 'approval_required' }, { status: 409 })
+    }
   }
 
   run.stages[stageIdx] = {

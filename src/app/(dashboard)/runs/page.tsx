@@ -4,7 +4,7 @@ import useSWR from 'swr'
 import { Fragment, Suspense, useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import Link from 'next/link'
-import { CheckCircle, XCircle, Clock, RefreshCw, ChevronDown, ChevronRight, Download, Search, Filter } from 'lucide-react'
+import { CheckCircle, XCircle, Clock, RefreshCw, ChevronDown, ChevronRight, Download, Search, Filter, ShieldCheck } from 'lucide-react'
 import { timeAgo, duration, cn, exportCsv } from '@/lib/utils'
 import type { PipelineRun, StageRun } from '@/lib/data-store'
 import { fetchJson, fetchList } from '@/lib/fetch-json'
@@ -17,6 +17,7 @@ const STATUS_COLOR: Record<string, string> = {
   pending:   'text-slate-400 bg-slate-500/10 border-slate-700/30',
   cancelled: 'text-slate-500 bg-slate-800/40 border-slate-700/30',
   skipped:   'text-slate-600 bg-slate-800/30 border-slate-800/30',
+  awaiting_approval: 'text-amber-400 bg-amber-500/10 border-amber-500/20',
 }
 const STATUS_ICON: Record<string, React.ReactNode> = {
   success:   <CheckCircle className="w-3.5 h-3.5 text-emerald-400" />,
@@ -25,6 +26,51 @@ const STATUS_ICON: Record<string, React.ReactNode> = {
   pending:   <Clock className="w-3.5 h-3.5 text-slate-500" />,
   skipped:   <Clock className="w-3.5 h-3.5 text-slate-700" />,
   cancelled: <XCircle className="w-3.5 h-3.5 text-slate-600" />,
+  awaiting_approval: <ShieldCheck className="w-3.5 h-3.5 text-amber-400" />,
+}
+
+function statusLabel(status: string) {
+  return status.replace(/_/g, ' ')
+}
+
+function ApprovalPanel({ run, onDecided }: { run: PipelineRun; onDecided?: () => void }) {
+  const stage = run.stages.find(s => s.approval?.status === 'pending')
+  const [comment, setComment] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState('')
+  if (run.status !== 'awaiting_approval' || !stage?.approval) return null
+  const decide = async (decision: 'approve' | 'reject') => {
+    setBusy(true)
+    setMessage('')
+    try {
+      await fetchJson(`/api/runs/${encodeURIComponent(run.id)}/approval`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision, comment }),
+      })
+      onDecided?.()
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : 'Approval failed.')
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div className="mb-4 p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 space-y-2">
+      <div className="font-semibold">Stage &quot;{stage.name}&quot; is waiting for approval</div>
+      <div className="text-amber-300/80">{stage.approval.reason}. Approvers: {stage.approval.approvers.length ? stage.approval.approvers.join(', ') : 'any admin'}.</div>
+      <input
+        value={comment} onChange={e => setComment(e.target.value)} maxLength={500}
+        placeholder="Comment (optional)" aria-label="Approval comment"
+        className="w-full px-2 py-1.5 rounded bg-slate-950 border border-slate-800 text-white placeholder-slate-600"
+      />
+      <div className="flex gap-2">
+        <button disabled={busy} onClick={() => decide('approve')} className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold disabled:opacity-50">Approve</button>
+        <button disabled={busy} onClick={() => decide('reject')} className="px-3 py-1.5 rounded bg-red-600/80 hover:bg-red-500 text-white font-semibold disabled:opacity-50">Reject</button>
+      </div>
+      {message && <p role="alert" className="text-red-400">{message}</p>}
+    </div>
+  )
 }
 
 function StageDetail({ stage }: { stage: StageRun }) {
@@ -82,7 +128,7 @@ function JenkinsConsole({ runId }: { runId: string }) {
   )
 }
 
-function RunDetail({ run }: { run: PipelineRun }) {
+function RunDetail({ run, onChanged }: { run: PipelineRun; onChanged?: () => void }) {
   const external = run.executionMode === 'jenkinsfile' || run.executionMode === 'argocd'
   const argoAppUrl = run.argoCdUrl && run.argoCdApplication?.trim()
     ? `${run.argoCdUrl.replace(/\/$/, '')}/applications/${encodeURIComponent(run.argoCdApplication.trim())}`
@@ -115,6 +161,7 @@ function RunDetail({ run }: { run: PipelineRun }) {
       {run.error && (
         <div className="mb-4 p-3 rounded-lg bg-red-500/10 border border-red-500/20 text-xs text-red-400">{run.error}</div>
       )}
+      <ApprovalPanel run={run} onDecided={onChanged} />
       {run.executionMode === 'jenkinsfile' && (
         <div className="mb-4 p-3 rounded-lg bg-blue-500/10 border border-blue-500/20 text-xs text-blue-300">
           Jenkinsfile pipeline{run.jenkinsBuildNumber != null ? ` · build #${run.jenkinsBuildNumber}` : ''}
@@ -166,7 +213,7 @@ function RunsContent() {
   if (date) query.set('date', date)
   if (statusFilter !== 'all') query.set('status', statusFilter)
   const { data: runs = [], error, isLoading, mutate } = useSWR<PipelineRun[]>(`/api/runs?${query}`, fetchList, { refreshInterval: 15000 })
-  const { data: focusedRun, error: focusedError, isLoading: focusedLoading } = useSWR<PipelineRun>(
+  const { data: focusedRun, error: focusedError, isLoading: focusedLoading, mutate: mutateFocused } = useSWR<PipelineRun>(
     focusedRunId ? `/api/runs/${encodeURIComponent(focusedRunId)}` : null, fetchJson, { refreshInterval: 15000 }
   )
   const [search, setSearch] = useState('')
@@ -252,7 +299,7 @@ function RunsContent() {
         </div>
         <div className="flex items-center gap-1.5">
           <Filter className="w-3.5 h-3.5 text-slate-500" />
-          {['all', 'completed', 'success', 'failed', 'running', 'pending', 'cancelled'].map(s => (
+          {['all', 'completed', 'success', 'failed', 'running', 'pending', 'awaiting_approval', 'cancelled'].map(s => (
             <button
               key={s}
               aria-pressed={statusFilter === s}
@@ -261,7 +308,7 @@ function RunsContent() {
                 'text-[10px] font-bold px-2 py-1 rounded-lg capitalize transition-colors',
                 statusFilter === s ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' : 'text-slate-500 hover:text-white border border-slate-800'
               )}
-            >{s}</button>
+            >{statusLabel(s)}</button>
           ))}
         </div>
         <button onClick={() => mutate()} className="text-xs text-slate-400 hover:text-white">Refresh runs</button>
@@ -279,7 +326,7 @@ function RunsContent() {
       {focusedRun && (
         <section className="bg-[#0d1117] border border-emerald-500/30 rounded-xl p-4" aria-label="Referenced pipeline run">
           <div className="text-xs font-semibold text-white mb-3">Referenced run</div>
-          <RunDetail run={focusedRun} />
+          <RunDetail run={focusedRun} onChanged={() => { void mutate(); void mutateFocused() }} />
         </section>
       )}
 
@@ -308,7 +355,7 @@ function RunsContent() {
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-1.5">
                         {STATUS_ICON[run.status] ?? STATUS_ICON.pending}
-                        <span className={cn('font-bold px-1.5 py-0.5 rounded border capitalize text-[10px]', STATUS_COLOR[run.status])}>{run.status}</span>
+                        <span className={cn('font-bold px-1.5 py-0.5 rounded border capitalize text-[10px]', STATUS_COLOR[run.status])}>{statusLabel(run.status)}</span>
                       </div>
                     </td>
                     <td className="px-4 py-3">
@@ -329,7 +376,7 @@ function RunsContent() {
                   {expandedId === run.id && (
                     <tr key={`${run.id}-detail`}>
                       <td colSpan={6} className="px-4 pb-4">
-                        <RunDetail run={run} />
+                        <RunDetail run={run} onChanged={() => void mutate()} />
                       </td>
                     </tr>
                   )}

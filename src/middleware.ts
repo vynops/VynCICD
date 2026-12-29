@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { jwtVerify } from 'jose'
+import { MissingSecretError, runnerTokenValid, sessionSecret } from '@/lib/server-secrets'
 
 const PUBLIC_PATHS = ['/login', '/api/auth/login', '/api/auth/logout']
 const RUNNER_API_PATHS = ['/api/runner', '/api/runs', '/api/webhooks', '/api/alerts/incoming', '/api/deployments', '/api/security']
@@ -19,8 +20,7 @@ export async function middleware(request: NextRequest) {
 
   // Allow runner agent and webhook calls through (they use x-runner-token header)
   if (isRunnerPath(pathname) && request.headers.has('x-runner-token')) {
-    const secret = process.env.RUNNER_SECRET ?? process.env.VYNCICD_SECRET ?? ''
-    if (!secret || request.headers.get('x-runner-token') !== secret) {
+    if (!runnerTokenValid(request.headers.get('x-runner-token'))) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
     return NextResponse.next()
@@ -43,10 +43,15 @@ export async function middleware(request: NextRequest) {
     return NextResponse.redirect(loginUrl)
   }
 
+  let secret: Uint8Array
   try {
-    const secret = new TextEncoder().encode(
-      process.env.VYNCICD_SECRET ?? 'vyncicd-dev-fallback-change-in-production'
-    )
+    secret = new TextEncoder().encode(sessionSecret())
+  } catch (error) {
+    if (!(error instanceof MissingSecretError)) throw error
+    return NextResponse.json({ error: 'Server is not configured: session secret missing.' }, { status: 503 })
+  }
+
+  try {
     const { payload } = await jwtVerify(token, secret)
     if (typeof payload.mustChangePassword !== 'boolean' || typeof payload.sessionVersion !== 'number') {
       throw new Error('Session renewal required')

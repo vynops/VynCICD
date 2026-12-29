@@ -1,12 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { runnerTokenValid } from '@/lib/server-secrets'
 import { requireRole } from '@/lib/auth'
 import { loadRuns, addRun } from '@/lib/data-store'
 
-const RUNNER_SECRET = process.env.RUNNER_SECRET ?? process.env.VYNCICD_SECRET ?? ''
-
 function authRunner(req: NextRequest): boolean {
-  const token = req.headers.get('x-runner-token') ?? ''
-  return Boolean(RUNNER_SECRET) && token === RUNNER_SECRET
+  return runnerTokenValid(req.headers.get('x-runner-token'))
 }
 
 export async function GET(req: NextRequest) {
@@ -27,7 +25,7 @@ export async function GET(req: NextRequest) {
   const from = req.nextUrl.searchParams.get('from')
   const date = req.nextUrl.searchParams.get('date')
   const executionMode = req.nextUrl.searchParams.get('executionMode')
-  if (status && !['pending', 'running', 'success', 'failed', 'cancelled', 'completed'].includes(status)
+  if (status && !['pending', 'running', 'success', 'failed', 'cancelled', 'completed', 'awaiting_approval'].includes(status)
     || executionMode && !['native', 'jenkinsfile', 'argocd'].includes(executionMode)
     || from && !Number.isFinite(Date.parse(from))
     || date && (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0, 10) !== date)) {

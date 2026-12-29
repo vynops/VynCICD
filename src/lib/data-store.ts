@@ -79,7 +79,17 @@ export interface Pipeline {
 }
 
 // ─── Pipeline Run ─────────────────────────────────────────────────────────────
-export type PipelineRunStatus = 'pending' | 'running' | 'success' | 'failed' | 'cancelled' | 'skipped'
+export type PipelineRunStatus = 'pending' | 'running' | 'success' | 'failed' | 'cancelled' | 'skipped' | 'awaiting_approval'
+
+export interface StageApproval {
+  status: 'pending' | 'approved' | 'rejected'
+  reason: string
+  approvers: string[]   // explicit approver emails; empty means admins decide
+  requestedAt: string
+  decidedBy?: string
+  decidedAt?: string
+  comment?: string
+}
 
 export interface StageRun {
   name: string
@@ -97,6 +107,7 @@ export interface StageRun {
   exitCode?: number
   logs: string[]
   retries: number
+  approval?: StageApproval
 }
 
 export interface PipelineRun {
@@ -106,6 +117,8 @@ export interface PipelineRun {
   repoFullName: string
   branch: string
   commit: string
+  commitSha?: string        // full commit SHA from the webhook; used for Git commit status reporting
+  checkoutSha?: string      // SHA the runner pinned on first checkout when no webhook SHA exists
   commitMessage: string
   author: string
   authorEmail: string
@@ -255,6 +268,7 @@ export function addRun(run: Omit<PipelineRun, 'id'>): PipelineRun {
   runs.unshift(r)
   // Keep last 500 runs
   saveRuns(runs.slice(0, 500))
+  emitRunStatus(r)
   return r
 }
 
@@ -294,9 +308,28 @@ export function updateRun(id: string, patch: Partial<PipelineRun>): PipelineRun 
   const runs = loadRuns()
   const idx = runs.findIndex(r => r.id === id)
   if (idx === -1) return null
+  const previousStatus = runs[idx].status
   runs[idx] = { ...runs[idx], ...patch }
   saveRuns(runs)
+  if (runs[idx].status !== previousStatus) emitRunStatus(runs[idx])
   return runs[idx]
+}
+
+// ─── Run status listeners ─────────────────────────────────────────────────────
+// Registry lives on globalThis so instrumentation and route bundles share it.
+type RunStatusListener = (run: PipelineRun) => void
+function runStatusListeners(): Set<RunStatusListener> {
+  const g = globalThis as typeof globalThis & { __vyncicdRunStatusListeners?: Set<RunStatusListener> }
+  return (g.__vyncicdRunStatusListeners ??= new Set())
+}
+export function onRunStatusChange(listener: RunStatusListener): () => void {
+  runStatusListeners().add(listener)
+  return () => { runStatusListeners().delete(listener) }
+}
+function emitRunStatus(run: PipelineRun) {
+  for (const listener of runStatusListeners()) {
+    try { listener(run) } catch (error) { console.error('[runs] status listener failed', error) }
+  }
 }
 
 export function appendStageLog(runId: string, stageName: string, lines: string[]): boolean {

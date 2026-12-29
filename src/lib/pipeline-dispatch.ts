@@ -4,7 +4,7 @@ import { triggerJenkinsJob } from '@/lib/jenkins'
 import { syncArgoApplication } from '@/lib/argocd'
 
 export type RunContext = Pick<PipelineRun,
-  'repoFullName' | 'branch' | 'commit' | 'commitMessage' | 'author' | 'authorEmail' | 'trigger' | 'cloneUrl' | 'provider'>
+  'repoFullName' | 'branch' | 'commit' | 'commitSha' | 'commitMessage' | 'author' | 'authorEmail' | 'trigger' | 'cloneUrl' | 'provider'>
 
 /** Create a run for the pipeline and hand it to its execution engine.
  *  Native runs stay pending for the runner; Jenkins and Argo CD runs are dispatched here. */

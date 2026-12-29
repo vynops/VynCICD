@@ -1,12 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { runnerTokenValid } from '@/lib/server-secrets'
 import { resolveDeployTarget } from '@/lib/clusters'
-
-const RUNNER_SECRET = process.env.RUNNER_SECRET ?? process.env.VYNCICD_SECRET ?? ''
 
 // Runner-only: resolve a deploy stage's environment to the registered cluster at execution time.
 export async function GET(req: NextRequest) {
-  const token = req.headers.get('x-runner-token') ?? ''
-  if (!RUNNER_SECRET || token !== RUNNER_SECRET) {
+  if (!runnerTokenValid(req.headers.get('x-runner-token'))) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   }
   const target = resolveDeployTarget(req.nextUrl.searchParams.get('environment') ?? undefined)

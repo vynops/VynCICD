@@ -3,6 +3,8 @@ import { requireRole } from '@/lib/auth'
 import { loadPipelines, savePipelines, type Pipeline } from '@/lib/data-store'
 import { recordAuditBestEffort } from '@/lib/audit-store'
 import { deployEnvironments, deployStageProblems, normalizeStages } from '@/lib/clusters'
+import { deleteScopeSecrets } from '@/lib/vault-store'
+import { validateCron, withScheduleTrigger } from '@/lib/cron'
 
 export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const auth = await requireRole(req, 'editor')
@@ -27,6 +29,16 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     return NextResponse.json({ error: 'Not found' }, { status: 404 })
   }
   const merged: Pipeline = { ...pipelines[idx], ...body }
+  if (body.schedule !== undefined) {
+    const schedule = typeof body.schedule === 'string' ? body.schedule.trim() : ''
+    const scheduleError = schedule ? validateCron(schedule) : null
+    if (scheduleError) {
+      recordAuditBestEffort(auth.id, 'pipeline.update', 'failed', `pipeline=${id};reason=invalid_schedule`, req)
+      return NextResponse.json({ error: `Schedule: ${scheduleError}` }, { status: 400 })
+    }
+    merged.schedule = schedule || undefined
+    merged.triggerOn = withScheduleTrigger(merged.triggerOn, !!schedule)
+  }
   if ((merged.executionMode ?? 'native') === 'native' && body.stages !== undefined) {
     merged.stages = normalizeStages(body.stages)
     merged.environments = deployEnvironments(merged.stages)
@@ -56,6 +68,7 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
     return NextResponse.json({ error: 'Not found' }, { status: 404 })
   }
   savePipelines(pipelines.filter(p => p.id !== id))
+  try { deleteScopeSecrets('pipeline', id) } catch (error) { console.error('[secrets] pipeline cleanup failed', error) }
   recordAuditBestEffort(auth.id, 'pipeline.delete', 'succeeded', `pipeline=${id}`, req)
   return new NextResponse(null, { status: 204 })
 }

@@ -78,6 +78,7 @@ async function isolated(run) {
       if (name === '@/lib/jenkins') return { triggerJenkinsJob: async () => ({ queueUrl: 'synthetic-queue' }) }
       if (name === '@/lib/argocd') return { syncArgoApplication: async () => {} }
       if (name === '@/lib/oncall-store' || name === '@/lib/notifier') return {}
+      if (name.startsWith('@/lib/')) return load('src', 'lib', `${name.slice(6)}.ts`)
       return originalRequire(name)
     }
     compiled._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
@@ -449,6 +450,32 @@ test('missing runner secrets cannot bypass route authorization', () => isolated(
   assert.equal((await settings.GET(fixture.request('/api/runner/settings', token, undefined, {
     'x-runner-token': 'anything',
   }))).status, 401)
+}))
+
+test('production fails closed without a session secret and flags the public development value', () => isolated(async fixture => {
+  const token = await bootstrap(fixture)
+  const auth = fixture.load('src', 'lib', 'auth.ts')
+  const secrets = fixture.load('src', 'lib', 'server-secrets.ts')
+  const { middleware } = fixture.load('src', 'middleware.ts')
+  const nodeEnv = process.env.NODE_ENV
+  delete process.env.VYNCICD_SECRET
+  process.env.NODE_ENV = 'production'
+  try {
+    assert.equal(await auth.verifySession(token), null)
+    await assert.rejects(() => auth.createSession({
+      id: 'u', email: 'u@test', name: 'U', role: 'admin', mustChangePassword: false, sessionVersion: 0,
+    }), /VYNCICD_SECRET/)
+    assert.equal((await middleware(fixture.request('/overview', token))).status, 503)
+
+    process.env.VYNCICD_SECRET = secrets.PUBLIC_DEV_SESSION_SECRET
+    assert.ok(secrets.secretWarnings().some(warning => /public development value/.test(warning)))
+    assert.ok(secrets.secretWarnings().every(warning => !warning.includes(secrets.PUBLIC_DEV_SESSION_SECRET)))
+    assert.equal(secrets.runnerTokenValid('wrong'), false)
+    assert.equal(secrets.runnerTokenValid(`${process.env.RUNNER_SECRET}x`), false)
+    assert.equal(secrets.runnerTokenValid(process.env.RUNNER_SECRET), true)
+  } finally {
+    process.env.NODE_ENV = nodeEnv
+  }
 }))
 
 test('runner settings expose saved Gitea clone credentials only to the runner', () => isolated(async fixture => {

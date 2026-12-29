@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { runnerTokenValid } from '@/lib/server-secrets'
 import { loadRuns, updateRun, loadEnvironments, type PipelineRunStatus } from '@/lib/data-store'
 import { createIncident, loadIncidents } from '@/lib/oncall-store'
 import { getSettings } from '@/lib/settings-store'
@@ -6,12 +7,10 @@ import { notifyBuildFailed, notifyBuildSucceeded, notifyIncidentOpened } from '@
 import { requireRole } from '@/lib/auth'
 import { recordAuditBestEffort } from '@/lib/audit-store'
 import { resolveDeployTarget } from '@/lib/clusters'
-
-const RUNNER_SECRET = process.env.RUNNER_SECRET ?? process.env.VYNCICD_SECRET ?? ''
+import { gateSatisfied } from '@/lib/approvals'
 
 function authRunner(req: NextRequest): boolean {
-  const token = req.headers.get('x-runner-token') ?? ''
-  return Boolean(RUNNER_SECRET) && token === RUNNER_SECRET
+  return runnerTokenValid(req.headers.get('x-runner-token'))
 }
 
 function recipientsFromSettings(): string[] {
@@ -69,7 +68,7 @@ export async function PATCH(
     return NextResponse.json({ error: 'unauthorized' }, { status: 401 })
   }
 
-  let body: { status: PipelineRunStatus; error?: string; finishedAt?: string; durationMs?: number }
+  let body: { status: PipelineRunStatus; error?: string; finishedAt?: string; durationMs?: number; checkoutSha?: string }
   try { body = await req.json() } catch {
     recordAuditBestEffort('runner', 'pipeline.run.complete', 'failed', `run=${id};reason=invalid_json`, req)
     return NextResponse.json({ error: 'Invalid run JSON.' }, { status: 400 })
@@ -84,6 +83,23 @@ export async function PATCH(
   const isTerminal = body.status === 'success' || body.status === 'failed' || body.status === 'cancelled'
   const previous = loadRuns().find(r => r.id === id)
 
+  // Only an approver (via /approval) moves a run out of awaiting_approval, and success needs every gate passed.
+  if (previous?.status === 'awaiting_approval') {
+    recordAuditBestEffort('runner', 'pipeline.run.complete', 'denied', `run=${id};reason=awaiting_approval`, req)
+    return NextResponse.json({ error: 'Run is waiting for approval.', code: 'approval_required' }, { status: 409 })
+  }
+  if (previous && body.status === 'success') {
+    const environments = loadEnvironments()
+    const blocked = previous.stages.some(s => !['success', 'skipped'].includes(s.status)
+      || s.status === 'success' && !gateSatisfied(s, previous.trigger, environments))
+    if (blocked) {
+      recordAuditBestEffort('runner', 'pipeline.run.complete', 'denied', `run=${id};reason=stages_incomplete_or_unapproved`, req)
+      return NextResponse.json({ error: 'Run cannot succeed until every stage has finished and every gate is approved.', code: 'approval_required' }, { status: 409 })
+    }
+  }
+  const checkoutSha = typeof body.checkoutSha === 'string' && /^[0-9a-f]{40,64}$/.test(body.checkoutSha)
+    && !previous?.commitSha && !previous?.checkoutSha ? body.checkoutSha : undefined
+
   // Calculate durationMs server-side if not provided by runner and status is terminal
   let durationMs = body.durationMs
   if (durationMs === undefined && isTerminal) {
@@ -97,6 +113,7 @@ export async function PATCH(
   const updated = updateRun(id, {
     status: body.status,
     ...(body.error ? { error: body.error } : {}),
+    ...(checkoutSha ? { checkoutSha } : {}),
     finishedAt: body.finishedAt ?? now,
     ...(durationMs !== undefined ? { durationMs } : {}),
   })

@@ -3,6 +3,7 @@ import { requireRole } from '@/lib/auth'
 import { loadPipelines, savePipelines, loadRepos, type Pipeline } from '@/lib/data-store'
 import { recordAuditBestEffort } from '@/lib/audit-store'
 import { deployEnvironments, deployStageProblems, normalizeStages } from '@/lib/clusters'
+import { validateCron, withScheduleTrigger } from '@/lib/cron'
 import crypto from 'crypto'
 
 export async function GET(req: NextRequest) {
@@ -22,7 +23,7 @@ export async function POST(req: NextRequest) {
     name?: string; repoId?: string; branch?: string; triggerOn?: Pipeline['triggerOn']
     stages?: Pipeline['stages']; environments?: Pipeline['environments']; executionMode?: Pipeline['executionMode']
     jenkinsJob?: string; jenkinsfilePath?: string; jenkinsParameters?: Record<string, string>
-    argoCdApplication?: string; argoCdProject?: string
+    argoCdApplication?: string; argoCdProject?: string; schedule?: string
   }
   try { body = await req.json() } catch {
     recordAuditBestEffort(auth.id, 'pipeline.create', 'failed', 'reason=invalid_json', req)
@@ -58,6 +59,13 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'repo not found' }, { status: 404 })
   }
 
+  const schedule = typeof body.schedule === 'string' ? body.schedule.trim() : ''
+  const scheduleError = schedule ? validateCron(schedule) : null
+  if (scheduleError) {
+    recordAuditBestEffort(auth.id, 'pipeline.create', 'failed', 'reason=invalid_schedule', req)
+    return NextResponse.json({ error: `Schedule: ${scheduleError}` }, { status: 400 })
+  }
+
   const isNative = executionMode !== 'jenkinsfile' && executionMode !== 'argocd'
   const cleanStages = isNative ? normalizeStages(stages) : []
   const problems = isNative ? deployStageProblems(cleanStages) : []
@@ -74,7 +82,8 @@ export async function POST(req: NextRequest) {
     repoFullName: repo.fullName,
     executionMode: executionMode === 'jenkinsfile' || executionMode === 'argocd' ? executionMode : 'native',
     branch,
-    triggerOn: triggerOn ?? ['push'],
+    triggerOn: withScheduleTrigger(triggerOn ?? ['push'], !!schedule),
+    ...(schedule ? { schedule } : {}),
     stages: cleanStages,
     environments: isNative ? deployEnvironments(cleanStages) : environments ?? [],
     enabled: true,

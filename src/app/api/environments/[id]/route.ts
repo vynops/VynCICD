@@ -3,6 +3,7 @@ import { requireRole } from '@/lib/auth'
 import { loadEnvironments, saveEnvironments } from '@/lib/data-store'
 import { pipelinesUsingEnvironment, validateEnvironment } from '@/lib/clusters'
 import { recordAuditBestEffort } from '@/lib/audit-store'
+import { deleteScopeSecrets, listSecrets } from '@/lib/vault-store'
 
 export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const auth = await requireRole(req, 'admin')
@@ -24,6 +25,11 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     if (users.length) {
       return NextResponse.json({
         error: `Environment "${current.name}" is used by pipeline(s): ${users.map(p => p.name).join(', ')}. It cannot be renamed.`,
+      }, { status: 409 })
+    }
+    if (listSecrets('environment', current.name).length) {
+      return NextResponse.json({
+        error: `Environment "${current.name}" has secrets. Delete them before renaming the environment.`,
       }, { status: 409 })
     }
   }
@@ -49,6 +55,7 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
     }, { status: 409 })
   }
   saveEnvironments(envs.filter(e => e.id !== id))
+  try { deleteScopeSecrets('environment', env.name) } catch (error) { console.error('[secrets] environment cleanup failed', error) }
   recordAuditBestEffort(auth.id, 'environment.delete', 'succeeded', `environment=${env.name}`, req)
   return NextResponse.json({ ok: true })
 }

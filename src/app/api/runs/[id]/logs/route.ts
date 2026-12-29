@@ -1,12 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { runnerTokenValid } from '@/lib/server-secrets'
 import { loadRuns, appendStageLog } from '@/lib/data-store'
+import { maskSecrets, runSecretValues, secretsForRun } from '@/lib/vault-store'
 import { requireRole } from '@/lib/auth'
 
-const RUNNER_SECRET = process.env.RUNNER_SECRET ?? process.env.VYNCICD_SECRET ?? ''
-
 function authRunner(req: NextRequest): boolean {
-  const token = req.headers.get('x-runner-token') ?? ''
-  return Boolean(RUNNER_SECRET) && token === RUNNER_SECRET
+  return runnerTokenValid(req.headers.get('x-runner-token'))
 }
 
 // POST /api/runs/[id]/logs  — runner appends log lines to a stage
@@ -22,7 +21,16 @@ export async function POST(
     return NextResponse.json({ error: 'stage and lines[] required' }, { status: 400 })
   }
 
-  const ok = appendStageLog(id, body.stage, body.lines)
+  const run = loadRuns().find(r => r.id === id)
+  let lines = body.lines.map(String)
+  if (run) {
+    try {
+      lines = maskSecrets(lines, runSecretValues(secretsForRun(run)))
+    } catch {
+      return NextResponse.json({ error: 'Secrets could not be loaded to mask logs.' }, { status: 500 })
+    }
+  }
+  const ok = appendStageLog(id, body.stage, lines)
   if (!ok) return NextResponse.json({ error: 'run or stage not found' }, { status: 404 })
   return NextResponse.json({ ok: true })
 }

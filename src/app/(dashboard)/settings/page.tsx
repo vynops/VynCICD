@@ -366,6 +366,15 @@ function SettingsContent() {
                 <NumberInput value={form.buildConcurrency ?? 4} onChange={v => update('buildConcurrency', v)} min={1} max={20} />
               </Field>
             </div>
+            <h3 className="text-sm font-semibold text-white">Git Commit Status</h3>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <Field label="Report run status to Git" desc="Push-triggered runs post pending/success/failure to the commit on GitHub, GitLab, Bitbucket or Gitea using the provider token above.">
+                <Toggle checked={form.commitStatusEnabled ?? true} onChange={v => update('commitStatusEnabled', v)} label="Report commit status" />
+              </Field>
+              <Field label="Public VynCICD URL" desc="Used for the status link back to the run. Falls back to VYNCICD_PUBLIC_URL." source="settings.json">
+                <Input value={form.publicUrl ?? ''} onChange={v => update('publicUrl', v)} placeholder="https://cicd.example.com" />
+              </Field>
+            </div>
           </>
         )}
 

@@ -17,6 +17,7 @@ const STATUS_ICON: Record<string, React.ReactNode> = {
   running:   <RefreshCw    className="w-3.5 h-3.5 text-blue-400 animate-spin" />,
   pending:   <Clock        className="w-3.5 h-3.5 text-slate-400" />,
   cancelled: <XCircle      className="w-3.5 h-3.5 text-slate-500" />,
+  awaiting_approval: <Clock className="w-3.5 h-3.5 text-amber-400" />,
 }
 const STATUS_COLOR: Record<string, string> = {
   success:   'text-emerald-400 bg-emerald-500/10 border-emerald-500/20',
@@ -24,6 +25,7 @@ const STATUS_COLOR: Record<string, string> = {
   running:   'text-blue-400 bg-blue-500/10 border-blue-500/20',
   pending:   'text-slate-400 bg-slate-500/10 border-slate-500/20',
   cancelled: 'text-slate-500 bg-slate-800/40 border-slate-700/30',
+  awaiting_approval: 'text-amber-400 bg-amber-500/10 border-amber-500/20',
 }
 
 function StatCard({ label, value, sub, trend, color, href }: { label: string; value: string | number; sub?: string; trend?: 'up' | 'down' | 'neutral'; color?: string; href?: string }) {

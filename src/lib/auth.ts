@@ -2,6 +2,7 @@ import { SignJWT, jwtVerify } from 'jose'
 import { cookies } from 'next/headers'
 import { NextRequest, NextResponse } from 'next/server'
 import { findUserById, isDesignatedSuperAdmin } from '@/lib/user-store'
+import { sessionSecret } from '@/lib/server-secrets'
 
 export interface SessionPayload {
   id: string
@@ -17,9 +18,7 @@ export interface SessionPayload {
 const ROLE_ORDER: Record<string, number> = { viewer: 0, editor: 1, admin: 2 }
 
 function getSecret(): Uint8Array {
-  return new TextEncoder().encode(
-    process.env.VYNCICD_SECRET ?? 'vyncicd-dev-fallback-change-in-production'
-  )
+  return new TextEncoder().encode(sessionSecret())
 }
 
 export function sessionCookieName(): string { return 'vyncicd_session' }

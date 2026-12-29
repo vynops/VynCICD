@@ -61,7 +61,10 @@ async function apiFetch(path, opts = {}) {
   const res = await fetch(url, { ...opts, headers: { ...HEADERS, ...(opts.headers ?? {}) } })
   if (!res.ok) {
     const text = await res.text().catch(() => '')
-    throw new Error(`API ${opts.method ?? 'GET'} ${path} → ${res.status}: ${text}`)
+    const err = new Error(`API ${opts.method ?? 'GET'} ${path} → ${res.status}: ${text}`)
+    err.status = res.status
+    try { err.code = JSON.parse(text).code } catch { /* non-JSON error body */ }
+    throw err
   }
   return res.json()
 }
@@ -97,6 +100,11 @@ async function getRuntimeSettings() {
  * Build the CI environment variables for a given run.
  * These are injected into every shell stage command.
  */
+// Never hand runner/server credentials to stage commands (repository code runs there).
+const CHILD_ENV_DENYLIST = new Set([
+  'RUNNER_SECRET', 'VYNCICD_SECRET', 'VYNCICD_ENCRYPTION_KEY', 'VYNCICD_DATABASE_URL', 'GITEA_TOKEN',
+])
+
 function ciEnv(run) {
   const repoSlug = run.repoFullName.replace('/', '-')
   const image = `${REGISTRY_URL}/${run.repoFullName}:${run.commit}`
@@ -104,8 +112,9 @@ function ciEnv(run) {
   // k3d creates the registry as cicd-registry (accessible inside cluster as cicd-registry:5000)
   const K8S_REGISTRY = process.env.K8S_REGISTRY_URL ?? 'cicd-registry:5000'
   const k8sImage = `${K8S_REGISTRY}/${run.repoFullName}:${run.commit}`
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !CHILD_ENV_DENYLIST.has(key)))
   return {
-    ...process.env,
+    ...inherited,
     CI: 'true',
     COMMIT: run.commit,
     BRANCH: run.branch,
@@ -123,6 +132,13 @@ function ciEnv(run) {
  */
 function resolveTemplate(str, env) {
   return str.replace(/\$\{([^}]+)\}/g, (_, key) => env[key] ?? `\${${key}}`)
+}
+
+/** Returns a function that replaces secret values (and each line of multi-line values) with ***. */
+function secretMasker(values) {
+  const needles = Array.from(new Set(values.flatMap(v => [v, ...String(v).split(/\r?\n/).map(p => p.trim())])
+    .filter(v => typeof v === 'string' && v.length >= 4))).sort((a, b) => b.length - a.length)
+  return line => needles.reduce((out, v) => out.split(v).join('***'), String(line))
 }
 
 // ── Stage executors ───────────────────────────────────────────────────────────
@@ -169,7 +185,7 @@ async function executeStage(run, stage, workDir, settings) {
   const startedAt = new Date().toISOString()
   const logBuffer = []
   let flushTimer
-  const env = ciEnv(run)
+  let mask = line => line
 
   async function flush() {
     if (!logBuffer.length) return
@@ -177,13 +193,23 @@ async function executeStage(run, stage, workDir, settings) {
     await pushLogs(runId, name, batch).catch(e => console.error(`[runner] log push error: ${e.message}`))
   }
 
-  function onLines(lines) {
+  function onLines(rawLines) {
+    const lines = rawLines.map(mask)
     logBuffer.push(...lines)
     lines.forEach(l => console.log(`  [${name}] ${l}`))
     if (!flushTimer) flushTimer = setInterval(() => flush(), 2000)
   }
 
-  await reportStage(runId, name, { status: 'running', startedAt })
+  try {
+    await reportStage(runId, name, { status: 'running', startedAt })
+  } catch (err) {
+    if (err.status === 409 && err.code === 'approval_required') {
+      console.log(`[runner] stage=${name} is waiting for approval; releasing run ${runId}`)
+      return { status: 'awaiting_approval', exitCode: 0 }
+    }
+    if (err.status === 409 && err.code === 'approval_rejected') return { status: 'cancelled', exitCode: 0 }
+    throw err
+  }
   console.log(`[runner] stage=${name} type=${type} starting`)
 
   let exitCode = 0
@@ -192,6 +218,12 @@ async function executeStage(run, stage, workDir, settings) {
   const timeoutMs = Math.max(1000, Number(stage.timeoutMinutes ?? settings.defaultTimeoutMinutes) * 60000)
 
   try {
+    // Secrets are released per stage, only after the server accepted this stage as running (gate passed).
+    // A failed fetch fails the stage rather than running it without its secrets.
+    const stageSecrets = (await apiFetch(`/api/runner/vault?runId=${encodeURIComponent(runId)}&stage=${encodeURIComponent(name)}`)).variables ?? {}
+    const env = { ...ciEnv(run), ...stageSecrets }
+    mask = secretMasker(Object.values(stageSecrets))
+
     if (type === 'run' || type === 'test' || type === 'build') {
       const shellCmd = stage.run ?? `echo "no run command for ${name}"`
       const result = await runCommand('bash', ['-c', shellCmd], { cwd: workDir, env }, onLines, timeoutMs)
@@ -220,7 +252,7 @@ async function executeStage(run, stage, workDir, settings) {
       exitCode = 0
 
     } else if (type === 'manual') {
-      onLines([`[manual] manual approval gates not yet wired — passing through`])
+      onLines([`[manual] approval granted, continuing`])
       exitCode = 0
 
     } else {
@@ -269,6 +301,24 @@ async function prepareWorkdir(run, settings) {
     console.log(`[runner] clone ok → ${workDir}`)
   } catch (err) {
     console.warn(`[runner] clone failed: ${redact(err.message)} — running stages without repo`)
+    return workDir
+  }
+
+  // Build the exact commit: the webhook SHA, or the SHA pinned on first checkout (so a run
+  // resumed after an approval gate never picks up commits pushed while it waited).
+  const pinned = run.commitSha || run.checkoutSha
+  const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: workDir })
+  const head = stdout.trim()
+  if (pinned && head !== pinned) {
+    try {
+      await execFileAsync('git', ['fetch', '--depth=1', 'origin', pinned], { cwd: workDir, timeout: 60000 })
+      await execFileAsync('git', ['checkout', '--detach', pinned], { cwd: workDir })
+      console.log(`[runner] checked out pinned commit ${pinned.slice(0, 12)}`)
+    } catch (err) {
+      throw new Error(`Commit ${pinned.slice(0, 12)} could not be checked out: ${redact(err.message)}`)
+    }
+  } else if (!pinned && /^[0-9a-f]{40,64}$/.test(head)) {
+    await patchRun(run.id, { status: 'running', checkoutSha: head })
   }
 
   return workDir
@@ -298,6 +348,12 @@ async function processRun(run, settings) {
         if (result.status !== 'failed' || attempt === maxAttempts) break
         await reportStage(run.id, stage.name, { status: 'pending', retries: attempt })
         console.log(`[runner] retrying stage=${stage.name} attempt=${attempt + 1}/${maxAttempts}`)
+      }
+
+      // Gated stage: the server parked the run until someone approves or rejects it
+      if (result.status === 'awaiting_approval' || result.status === 'cancelled') {
+        rmSync(workDir, { recursive: true, force: true })
+        return
       }
 
       // Stop pipeline on failure (unless allowFailure)

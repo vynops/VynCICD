@@ -1,13 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { runnerTokenValid } from '@/lib/server-secrets'
 import { requireRole } from '@/lib/auth'
 import { loadRuns, loadScans, saveScans } from '@/lib/data-store'
 import type { SecurityScan, SecretFinding, Vulnerability, VulnSeverity } from '@/lib/data-store'
 import crypto from 'crypto'
 
-const RUNNER_SECRET = process.env.RUNNER_SECRET ?? process.env.VYNCICD_SECRET ?? ''
 function authRunner(req: NextRequest): boolean {
-  const token = req.headers.get('x-runner-token') ?? ''
-  return Boolean(RUNNER_SECRET) && token === RUNNER_SECRET
+  return runnerTokenValid(req.headers.get('x-runner-token'))
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
