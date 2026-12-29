@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireRole } from '@/lib/auth'
-import { loadRepos, saveRepos, addRepo, purgeDemo } from '@/lib/data-store'
+import { loadRepos, loadPipelines, addRepo, purgeDemo } from '@/lib/data-store'
 import { loadIncidents, saveIncidents } from '@/lib/oncall-store'
 import { getSettings } from '@/lib/settings-store'
 import type { GitProvider } from '@/lib/data-store'
@@ -19,7 +19,14 @@ function buildCloneUrl(provider: GitProvider, owner: string, name: string): stri
 export async function GET(req: NextRequest) {
   const auth = await requireRole(req, 'viewer')
   if (auth instanceof NextResponse) return auth
-  return NextResponse.json(loadRepos())
+  // Run status is recorded on pipelines, so derive each repo's last run from its most recent pipeline run.
+  const pipelines = loadPipelines()
+  return NextResponse.json(loadRepos().map(repo => {
+    const latest = pipelines
+      .filter(p => p.repoId === repo.id && p.lastRunAt)
+      .sort((a, b) => Date.parse(b.lastRunAt!) - Date.parse(a.lastRunAt!))[0]
+    return latest ? { ...repo, lastRunAt: latest.lastRunAt, lastRunStatus: latest.lastRunStatus } : repo
+  }))
 }
 
 export async function POST(req: NextRequest) {
