@@ -409,8 +409,18 @@ async function prepareWorkdir(run, settings) {
     ], { timeout: 60000 })
     console.log(`[runner] clone ok → ${workDir}`)
   } catch (err) {
-    console.warn(`[runner] clone failed: ${redact(err.message)} — running stages without repo`)
-    return workDir
+    // A pull request from a fork has no source branch in the base repository: clone the target
+    // branch instead and fetch the pinned head commit below.
+    const fallback = run.pullRequest?.targetBranch && run.commitSha ? run.pullRequest.targetBranch : null
+    try {
+      if (!fallback) throw err
+      rmSync(workDir, { recursive: true, force: true })
+      await execFileAsync('git', ['clone', '--depth=1', '--branch', fallback, repoUrl, workDir], { timeout: 60000 })
+      console.log(`[runner] clone ok (pull request target ${fallback}) → ${workDir}`)
+    } catch {
+      console.warn(`[runner] clone failed: ${redact(err.message)} — running stages without repo`)
+      return workDir
+    }
   }
 
   // Build the exact commit: the webhook SHA, or the SHA pinned on first checkout (so a run
@@ -420,7 +430,15 @@ async function prepareWorkdir(run, settings) {
   const head = stdout.trim()
   if (pinned && head !== pinned) {
     try {
-      await execFileAsync('git', ['fetch', '--depth=1', 'origin', pinned], { cwd: workDir, timeout: 60000 })
+      try {
+        await execFileAsync('git', ['fetch', '--depth=1', 'origin', pinned], { cwd: workDir, timeout: 60000 })
+      } catch (err) {
+        const prRef = run.pullRequest?.number
+          ? (run.provider === 'gitlab' ? `refs/merge-requests/${run.pullRequest.number}/head` : `refs/pull/${run.pullRequest.number}/head`)
+          : null
+        if (!prRef) throw err
+        await execFileAsync('git', ['fetch', '--depth=1', 'origin', prRef], { cwd: workDir, timeout: 60000 })
+      }
       await execFileAsync('git', ['checkout', '--detach', pinned], { cwd: workDir })
       console.log(`[runner] checked out pinned commit ${pinned.slice(0, 12)}`)
     } catch (err) {

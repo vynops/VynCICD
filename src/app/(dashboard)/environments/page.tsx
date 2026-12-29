@@ -7,6 +7,7 @@ import { timeAgo, cn } from '@/lib/utils'
 import { fetchList } from '@/lib/fetch-json'
 import type { Cluster, Deployment, Environment, EnvType } from '@/lib/data-store'
 import SecretsPanel from '@/components/SecretsPanel'
+import TeamPicker from '@/components/team/TeamPicker'
 
 type EnvironmentView = Environment & { deployReady?: boolean; deployProblem?: string }
 type ClusterView = Cluster & { ready: boolean }
@@ -45,6 +46,8 @@ function EnvModal({ env, envs, clusters, onClose, onSave }: { env?: Environment;
   const [isProtected, setIsProtected] = useState(env?.protected ?? false)
   const [requiresApproval, setRequiresApproval] = useState(env?.requiresApproval ?? false)
   const [approvers, setApprovers] = useState(env?.approvers?.join(', ') ?? '')
+  const [approverTeams, setApproverTeams] = useState<string[]>(env?.approverTeams ?? [])
+  const [deployTeams, setDeployTeams] = useState<string[]>(env?.deployTeams ?? [])
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const selectedCluster = clusters.find(c => c.name === clusterName)
@@ -58,6 +61,7 @@ function EnvModal({ env, envs, clusters, onClose, onSave }: { env?: Environment;
       promotesTo: promotesTo || undefined,
       requiresApproval, approvers: approvers.split(',').map(s => s.trim()).filter(Boolean),
       protected: isProtected,
+      approverTeams, deployTeams,
     }
     setError('')
     try {
@@ -146,8 +150,14 @@ function EnvModal({ env, envs, clusters, onClose, onSave }: { env?: Environment;
             <div>
               <label className="text-[11px] text-slate-400 block mb-1.5">Approver emails (comma-separated)</label>
               <input value={approvers} onChange={e => setApprovers(e.target.value)} placeholder="lead@example.com, ops@example.com" className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white placeholder-slate-600 focus:outline-none focus:border-emerald-500/50" />
+              <label className="text-[11px] text-slate-400 block mt-3 mb-1.5">Approver teams <span className="text-slate-600">(members can also approve)</span></label>
+              <TeamPicker value={approverTeams} onChange={setApproverTeams} />
             </div>
           )}
+          <div>
+            <label className="text-[11px] text-slate-400 block mb-1.5">Deploy teams <span className="text-slate-600">(optional — when set, only admins and these teams can manually run pipelines that deploy here)</span></label>
+            <TeamPicker value={deployTeams} onChange={setDeployTeams} />
+          </div>
         </div>
         <div className="flex gap-3 mt-6">
           <button onClick={onClose} className="flex-1 py-2.5 rounded-xl border border-slate-700 text-slate-400 text-sm hover:border-slate-600 transition-colors">Cancel</button>

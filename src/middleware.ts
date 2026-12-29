@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { jwtVerify } from 'jose'
 import { MissingSecretError, runnerTokenValid, sessionSecret } from '@/lib/server-secrets'
 
-const PUBLIC_PATHS = ['/login', '/api/auth/login', '/api/auth/logout']
+const PUBLIC_PATHS = ['/login', '/api/auth/login', '/api/auth/logout', '/api/auth/oidc']
 const RUNNER_API_PATHS = ['/api/runner', '/api/runs', '/api/webhooks', '/api/alerts/incoming', '/api/deployments', '/api/security']
 
 function isPublic(pathname: string): boolean {

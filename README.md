@@ -661,6 +661,43 @@ Clusters in use by an environment, and environments in use by a pipeline,
 cannot be deleted (or renamed). Argo CD and Jenkins pipelines are unaffected:
 their target comes from the Argo CD Application or the Jenkinsfile.
 
+### Triggers, ownership and notifications
+
+The pipeline editor's **Triggers** section controls which webhook
+events start a run. Every list field takes globs (`*`, `**`, `?`, `{a,b}`, a
+leading `!` negates; the last matching pattern wins):
+
+| Field | Applies to | Behaviour |
+| --- | --- | --- |
+| Branch (legacy) | push | Exact name or glob; empty, `*` or `**` = every branch |
+| Branches / ignored branches | push | When set, `branches` replaces the legacy field; ignores always win |
+| Paths / ignored paths | push, pull request | Matched against changed files. Bitbucket and truncated payloads (GitHub/Gitea ≥ 20 commits, large GitLab pushes) have no full file list, so they always match |
+| Tags | tag | Requires the **Tag** trigger; empty = every tag |
+| PR target branches | pull request | Requires the **Pull request** trigger; matches the PR's target branch |
+
+Pull request builds start on GitHub/Gitea `pull_request` (opened, synchronize,
+reopened), GitLab `Merge Request Hook` (open, reopen, and update with new
+commits) and Bitbucket `pullrequest:created`/`updated`. The run uses the source
+branch and head SHA, so the commit status appears on the PR. Pull requests from
+forks are **untrusted**: they get no vault variables, deploy stages are skipped,
+and Jenkins/Argo CD pipelines are not started. Bitbucket fork PRs are ignored.
+Branch deletions never trigger. Tag pushes trigger only pipelines that include
+the **Tag** trigger.
+
+**Owner teams** (set by admins) restrict editing and manual runs to admins and
+members of those teams with the editor role. Environments may set **deploy
+teams** (only they may manually start runs that deploy there) and **approver
+teams** (they are added to the environment's approvers). Webhook and scheduled
+runs stay governed by approval gates. Manage teams under **Team → Teams**. A team
+can sync membership from an IdP group on SSO login.
+
+Per-pipeline **notifications** send to Slack, Microsoft Teams and/or email
+(defaults: failure, fixed, approval required). A run is "fixed" when it succeeds
+and the previous finished run on the same branch failed. Approval requests also
+email the gate's approvers. Messages contain only run metadata and a link built
+from the public URL. When a pipeline has its own notification settings, the
+global build success/failure alerts are not sent for it.
+
 ### Template variables
 
 | Variable | Meaning |
@@ -1954,6 +1991,34 @@ Channels can be independently enabled or disabled:
 - Microsoft Teams.
 - Custom webhook.
 - SMTP email.
+
+### Single sign-on (OIDC)
+
+**Settings → Single sign-on** (admin) configures an OpenID Connect provider
+(Keycloak, Okta, Microsoft Entra ID, Google, Dex, GitLab):
+
+1. Set **Settings → Git Commit Status → Public URL** first. In the identity
+   provider, register a confidential web client with the redirect URI
+   `<public URL>/api/auth/oidc/callback`.
+2. Enter the issuer URL, which must match the discovery document's `issuer`
+   exactly. For Entra ID use `https://login.microsoftonline.com/<tenant-id>/v2.0`.
+   Also enter the client ID and secret, and the scopes (`openid profile email`;
+   add `groups` where the provider needs it).
+3. Optional: a groups claim (dotted paths such as `realm_access.roles` work), allowed
+   email domains, auto-provisioning with a default role, and a group→role mapping
+   (one `group=role` per line, highest role wins). With a mapping, roles are
+   re-synced at every SSO login.
+4. **Link existing password accounts** lets SSO sign in to a matching password
+   account if it is not yet bound to another SSO identity. Without it, such logins
+   are refused.
+5. Clear **Allow password sign-in for non-admin users** to make SSO mandatory. Admins can always use
+   password sign-in as a break-glass path.
+
+The flow uses authorization code + PKCE, `state` and `nonce` in a signed,
+short-lived httpOnly cookie, and validates the ID token signature (JWKS),
+issuer, audience, nonce and expiry. Logins are audited. LDAP/Active Directory is
+not supported directly: put Keycloak (user federation) or Dex (LDAP connector)
+in front of it and connect VynCICD to that via OIDC.
 
 ### AI Copilot
 

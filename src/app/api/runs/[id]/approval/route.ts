@@ -4,6 +4,7 @@ import { loadEnvironments, loadPipelines, loadRuns, savePipelines, updateRun, ty
 import { canApprove, deriveRunStatus, stageAwaitingApproval } from '@/lib/approvals'
 import { isDagStages } from '@/lib/stage-graph'
 import { recordAuditBestEffort } from '@/lib/audit-store'
+import { approverTeamRefs } from '@/lib/team-store'
 
 // POST /api/runs/[id]/approval — approve or reject the stage a run is waiting on
 export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -27,7 +28,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   }
 
   const detail = `pipeline=${run.pipelineId};run=${id};stage=${stage.name};environment=${stage.environment ?? 'none'}`
-  if (!canApprove(auth, stage, loadEnvironments())) {
+  const environments = loadEnvironments()
+  if (!canApprove(auth, stage, environments, approverTeamRefs(environments))) {
     recordAuditBestEffort(auth.id, 'pipeline.run.approval', 'denied', detail, req)
     return NextResponse.json({ error: 'You are not an approver for this stage.' }, { status: 403 })
   }

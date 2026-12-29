@@ -7,6 +7,9 @@ import { deleteScopeSecrets } from '@/lib/vault-store'
 import { validateCron, withScheduleTrigger } from '@/lib/cron'
 import { DEFAULT_DEFINITION_PATH, pipelineEngineFields, stageEngineProblems, type PipelineEngineInput } from '@/lib/pipeline-spec'
 import { stageGraphProblems } from '@/lib/stage-graph'
+import { pipelineEditProblem, usesTeams } from '@/lib/access'
+import { loadTeamRefs, loadTeams } from '@/lib/team-store'
+import { applyPipelineExtras, parsePipelineExtras, sameTeams } from '@/lib/pipeline-extras'
 
 export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const auth = await requireRole(req, 'editor')
@@ -30,7 +33,21 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     recordAuditBestEffort(auth.id, 'pipeline.update', 'failed', `pipeline=${id};reason=not_found`, req)
     return NextResponse.json({ error: 'Not found' }, { status: 404 })
   }
-  const merged: Pipeline = { ...pipelines[idx], ...body }
+  const accessProblem = usesTeams(pipelines[idx]) ? pipelineEditProblem(auth, pipelines[idx], loadTeamRefs()) : null
+  if (accessProblem) {
+    recordAuditBestEffort(auth.id, 'pipeline.update', 'denied', `pipeline=${id};reason=not_owner`, req)
+    return NextResponse.json({ error: accessProblem }, { status: 403 })
+  }
+  if ('ownerTeams' in body && auth.role !== 'admin' && !sameTeams(Array.isArray(body.ownerTeams) ? body.ownerTeams : undefined, pipelines[idx].ownerTeams)) {
+    recordAuditBestEffort(auth.id, 'pipeline.update', 'denied', `pipeline=${id};reason=owner_change_requires_admin`, req)
+    return NextResponse.json({ error: 'Only admins can change which teams own a pipeline.' }, { status: 403 })
+  }
+  const extras = parsePipelineExtras(body as Record<string, unknown>, () => new Set(loadTeams().map(t => t.id)))
+  if ('error' in extras) {
+    recordAuditBestEffort(auth.id, 'pipeline.update', 'failed', `pipeline=${id};reason=invalid_extras`, req)
+    return NextResponse.json({ error: extras.error }, { status: 400 })
+  }
+  const merged: Pipeline = applyPipelineExtras({ ...pipelines[idx], ...body }, extras.value)
   const engine = pipelineEngineFields(body as PipelineEngineInput)
   if (!engine.ok) {
     recordAuditBestEffort(auth.id, 'pipeline.update', 'failed', `pipeline=${id};reason=invalid_engine_fields`, req)

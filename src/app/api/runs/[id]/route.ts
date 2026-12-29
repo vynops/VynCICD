@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { runnerTokenValid } from '@/lib/server-secrets'
-import { loadRuns, updateRun, loadEnvironments, type PipelineRunStatus } from '@/lib/data-store'
+import { loadRuns, updateRun, loadEnvironments, loadPipelines, type PipelineRunStatus } from '@/lib/data-store'
 import { createIncident, loadIncidents } from '@/lib/oncall-store'
 import { getSettings } from '@/lib/settings-store'
 import { notifyBuildFailed, notifyBuildSucceeded, notifyIncidentOpened } from '@/lib/notifier'
@@ -149,11 +149,12 @@ export async function PATCH(
     } catch { /* non-fatal */ }
   }
 
-  // Fallback notifications for direct PATCH transitions
+  // Fallback notifications for direct PATCH transitions (pipelines with their own settings use the run status listener)
   if (previous?.status !== body.status) {
     const emails = recipientsFromSettings()
+    const ownNotifications = Boolean(loadPipelines().find(p => p.id === updated.pipelineId)?.notifications)
     if (body.status === 'failed') {
-      notifyBuildFailed({
+      if (!ownNotifications) notifyBuildFailed({
         pipeline: updated.pipelineName,
         repo: updated.repoFullName,
         branch: updated.branch,
@@ -180,7 +181,7 @@ export async function PATCH(
       }
     }
 
-    if (body.status === 'success') {
+    if (body.status === 'success' && !ownNotifications) {
       notifyBuildSucceeded({
         pipeline: updated.pipelineName,
         repo: updated.repoFullName,

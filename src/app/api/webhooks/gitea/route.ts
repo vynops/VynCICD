@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import crypto from 'crypto'
 import { getSettings } from '@/lib/settings-store'
-import { processWebhookPush } from '@/lib/webhook-utils'
+import { respondToWebhook } from '@/lib/webhook-utils'
+import { parseGiteaWebhook } from '@/lib/trigger-filters'
 
 function verifySignature(body: string, sigHeader: string | null): boolean {
   const secret = getSettings().giteaWebhookSecret
@@ -30,23 +31,7 @@ export async function POST(req: NextRequest) {
   }
 
   const event = req.headers.get('x-gitea-event') ?? req.headers.get('x-github-event') ?? 'push'
-  if (event !== 'push') return NextResponse.json({ ok: true, skipped: 'not a push event' })
+  if (event !== 'push' && event !== 'pull_request') return NextResponse.json({ ok: true, skipped: 'not a push or pull request event' })
 
-  const ref = (payload.ref as string) ?? 'refs/heads/main'
-  const branch = ref.replace(/^refs\/heads\//, '')
-  const commitsArr = payload.commits as Record<string, unknown>[] | undefined
-  const headCommit = (payload.head_commit ?? commitsArr?.[0]) as Record<string, unknown> | undefined
-  const commit = (headCommit?.id as string) ?? 'unknown'
-  const commitMessage = (headCommit?.message as string) ?? ''
-  const author = ((headCommit?.author as Record<string, string>)?.name) ?? 'unknown'
-  const authorEmail = ((headCommit?.author as Record<string, string>)?.email) ?? ''
-  const repoPayload = payload.repository as Record<string, unknown>
-  const fullName = (repoPayload?.full_name as string) ?? ''
-
-  const created = await processWebhookPush({ fullName, branch, commit, commitMessage, author, authorEmail, provider: 'gitea' }, req)
-
-  if (created.length === 0)
-    return NextResponse.json({ ok: true, message: 'no matching pipelines', fullName, branch })
-
-  return NextResponse.json({ ok: true, runs: created }, { status: 201 })
+  return respondToWebhook(parseGiteaWebhook(event, payload), req)
 }

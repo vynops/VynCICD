@@ -115,7 +115,34 @@ export interface Pipeline {
   definitionPath?: string            // default .vyncicd.yml
   runsOn?: string[]                  // runner labels required for every run of this pipeline
   executor?: StageExecutor           // default executor for stages that do not set one
+  // Trigger filters (globs; "!pattern" negates). Absent = legacy `branch` matching.
+  branches?: string[]
+  branchesIgnore?: string[]
+  paths?: string[]
+  pathsIgnore?: string[]
+  tags?: string[]
+  pullRequestTargets?: string[]
+  ownerTeams?: string[]     // team ids; when set only admins or editors in these teams may change/run the pipeline
+  notifications?: PipelineNotifications
   _demo?: boolean
+}
+
+export type NotificationChannel = 'slack' | 'teams' | 'email'
+export interface PipelineNotifications {
+  onSuccess?: boolean
+  onFailure?: boolean
+  onFixed?: boolean
+  onApprovalRequired?: boolean
+  channels: NotificationChannel[]
+  emails?: string[]
+}
+
+export interface PullRequestInfo {
+  number: number
+  url?: string
+  title?: string
+  targetBranch: string
+  sourceRepo?: string
 }
 
 // ─── Pipeline Run ─────────────────────────────────────────────────────────────
@@ -195,6 +222,8 @@ export interface PipelineRun {
   runsOn?: string[]         // labels a runner must advertise to claim this run
   claimedBy?: string        // runner id that last claimed the run
   claimedAt?: string
+  pullRequest?: PullRequestInfo
+  untrusted?: boolean       // fork pull request: no vault secrets, no deploy stages
   _demo?: boolean
 }
 
@@ -221,6 +250,8 @@ export interface Environment {
   protected: boolean
   requiresApproval: boolean
   approvers: string[]    // user emails
+  approverTeams?: string[] // team ids whose members may approve gated deploys
+  deployTeams?: string[]   // team ids whose members may manually run deploys here
   variables: Record<string, string>
   createdAt: string
   promotesTo?: string    // next environment in the promotion order (e.g. dev → staging → prod)

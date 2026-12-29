@@ -6,6 +6,8 @@ import { getSettings } from '@/lib/settings-store'
 import { resolveRunDefinition, startPipelineRun } from '@/lib/pipeline-dispatch'
 import type { ResolvedDefinition } from '@/lib/pipeline-source'
 import { recordAuditBestEffort } from '@/lib/audit-store'
+import { deployAccessProblem, pipelineEditProblem, usesTeams } from '@/lib/access'
+import { loadTeamRefs } from '@/lib/team-store'
 
 export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const auth = await requireRole(req, 'editor')
@@ -27,6 +29,13 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     recordAuditBestEffort(auth.id, 'pipeline.run.trigger', 'denied', `pipeline=${id};reason=disabled`, req)
     return NextResponse.json({ error: 'Pipeline is disabled' }, { status: 409 })
   }
+  const isNative = (pipeline.executionMode ?? 'native') === 'native'
+  const envs = isNative ? loadEnvironments() : []
+  const ownerProblem = pipeline.ownerTeams?.length ? pipelineEditProblem(auth, pipeline, loadTeamRefs()) : null
+  if (ownerProblem) {
+    recordAuditBestEffort(auth.id, 'pipeline.run.trigger', 'denied', `pipeline=${id};reason=team_access`, req)
+    return NextResponse.json({ error: ownerProblem }, { status: 403 })
+  }
   if (pipeline.executionMode === 'argocd' && !pipeline.argoCdApplication?.trim()) {
     recordAuditBestEffort(auth.id, 'pipeline.run.trigger', 'failed', `pipeline=${id};reason=argocd_application_missing`, req)
     return NextResponse.json({ error: 'Configure an Argo CD application before triggering this pipeline.' }, { status: 400 })
@@ -34,18 +43,27 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   const repos = loadRepos()
   const repo = repos.find(r => r.id === pipeline.repoId)
   const settings = getSettings()
-  const branch = pipeline.branch === '**' ? 'main' : pipeline.branch
+  const branch = pipeline.branch === '**' || /[*?{]/.test(pipeline.branch) ? 'main' : pipeline.branch
   const repoFullName = repo?.fullName ?? pipeline.repoFullName
   let definition: ResolvedDefinition | undefined
-  if ((pipeline.executionMode ?? 'native') === 'native') {
-    const envs = loadEnvironments()
-    // Repository-defined pipelines are resolved first so the deploy and protected-environment checks
-    // below apply to the stages that will actually run.
-    let stages = pipeline.stages
-    if (pipeline.definitionSource === 'repo') {
-      definition = await resolveRunDefinition(pipeline, { repoFullName, branch }, settings)
-      stages = definition.ok ? definition.stages : []
-    }
+  // Repository-defined pipelines are resolved first so the team, deploy and protected-environment
+  // checks below apply to the stages that will actually run.
+  let stages = pipeline.stages
+  if (isNative && pipeline.definitionSource === 'repo') {
+    definition = await resolveRunDefinition(pipeline, { repoFullName, branch }, settings)
+    stages = definition.ok ? definition.stages : []
+  }
+  const effective = { ...pipeline, stages }
+  const teamScoped = usesTeams(effective, envs)
+  const teams = teamScoped ? loadTeamRefs() : []
+  // requireRole already enforced editor; team ownership only narrows access when configured.
+  const accessProblem = !teamScoped ? null
+    : pipelineEditProblem(auth, pipeline, teams) ?? (isNative ? deployAccessProblem(auth, effective, envs, teams) : null)
+  if (accessProblem) {
+    recordAuditBestEffort(auth.id, 'pipeline.run.trigger', 'denied', `pipeline=${id};reason=team_access`, req)
+    return NextResponse.json({ error: accessProblem }, { status: 403 })
+  }
+  if (isNative) {
     const problems = deployStageProblems(stages, envs)
     if (problems.length) {
       recordAuditBestEffort(auth.id, 'pipeline.run.trigger', 'denied', `pipeline=${id};reason=invalid_deploy_target`, req)

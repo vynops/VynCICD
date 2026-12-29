@@ -1,8 +1,11 @@
 'use client'
 
-import { useState, FormEvent } from 'react'
+import { useEffect, useState, FormEvent } from 'react'
 import { useRouter } from 'next/navigation'
-import { GitBranch, AlertCircle, Eye, EyeOff, Loader2 } from 'lucide-react'
+import { GitBranch, AlertCircle, Eye, EyeOff, Loader2, KeyRound } from 'lucide-react'
+import { OIDC_ERROR_MESSAGES } from '@/lib/oidc-messages'
+
+interface SsoProvider { enabled: boolean; displayName: string; passwordLoginAllowed: boolean }
 
 export default function LoginPage() {
   const router = useRouter()
@@ -11,6 +14,18 @@ export default function LoginPage() {
   const [showPw, setShowPw] = useState(false)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [sso, setSso] = useState<SsoProvider | null>(null)
+  const [showPasswordForm, setShowPasswordForm] = useState(false)
+
+  useEffect(() => {
+    const code = new URLSearchParams(window.location.search).get('error')
+    if (code) setError(OIDC_ERROR_MESSAGES[code] ?? OIDC_ERROR_MESSAGES.sso_failed ?? 'Single sign-on failed.')
+    fetch('/api/auth/oidc/provider').then(r => r.ok ? r.json() : null).then(data => setSso(data)).catch(() => setSso(null))
+  }, [])
+
+  const ssoEnabled = Boolean(sso?.enabled)
+  // Password login stays reachable as admin break-glass even when SSO-only mode is configured.
+  const passwordVisible = !ssoEnabled || sso?.passwordLoginAllowed || showPasswordForm
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
@@ -60,6 +75,23 @@ export default function LoginPage() {
             </div>
           )}
 
+          {ssoEnabled && (
+            <>
+              <a href="/api/auth/oidc/login"
+                className="w-full py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white font-bold text-sm transition-colors flex items-center justify-center gap-2">
+                <KeyRound size={14} /> Sign in with {sso?.displayName || 'SSO'}
+              </a>
+              {passwordVisible ? (
+                <div className="flex items-center gap-2 text-[11px] text-slate-600"><span className="flex-1 h-px bg-slate-800" />or use your password<span className="flex-1 h-px bg-slate-800" /></div>
+              ) : (
+                <button type="button" onClick={() => setShowPasswordForm(true)} className="w-full text-center text-[11px] text-slate-500 hover:text-slate-300">
+                  Administrator password sign-in
+                </button>
+              )}
+            </>
+          )}
+
+          {passwordVisible && <>
           <div>
             <label className="text-xs font-medium text-slate-400 block mb-1.5">Email</label>
             <input
@@ -90,6 +122,7 @@ export default function LoginPage() {
             className="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-white font-bold text-sm transition-colors flex items-center justify-center gap-2">
             {loading ? <><Loader2 size={14} className="animate-spin" /> Signing in...</> : 'Sign In'}
           </button>
+          </>}
         </form>
 
         <p className="text-center text-xs text-slate-600 mt-4">

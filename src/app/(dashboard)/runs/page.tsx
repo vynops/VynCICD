@@ -39,7 +39,12 @@ function ApprovalPanel({ run, onDecided }: { run: PipelineRun; onDecided?: () =>
   const [comment, setComment] = useState('')
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
+  const { data: me } = useSWR<{ email: string; role: string }>('/api/auth/me', fetchJson)
   if (run.status !== 'awaiting_approval' || !stage?.approval) return null
+  // Mirrors lib/approvals canApprove using the approver snapshot (listed emails plus approver-team members).
+  const allowed = !me || (stage.approval.approvers.length
+    ? stage.approval.approvers.includes(me.email.trim().toLowerCase())
+    : me.role === 'admin')
   const decide = async (decision: 'approve' | 'reject') => {
     setBusy(true)
     setMessage('')
@@ -66,9 +71,10 @@ function ApprovalPanel({ run, onDecided }: { run: PipelineRun; onDecided?: () =>
         className="w-full px-2 py-1.5 rounded bg-slate-950 border border-slate-800 text-white placeholder-slate-600"
       />
       <div className="flex gap-2">
-        <button disabled={busy} onClick={() => decide('approve')} className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold disabled:opacity-50">Approve</button>
-        <button disabled={busy} onClick={() => decide('reject')} className="px-3 py-1.5 rounded bg-red-600/80 hover:bg-red-500 text-white font-semibold disabled:opacity-50">Reject</button>
+        <button disabled={busy || !allowed} onClick={() => decide('approve')} className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold disabled:opacity-50">Approve</button>
+        <button disabled={busy || !allowed} onClick={() => decide('reject')} className="px-3 py-1.5 rounded bg-red-600/80 hover:bg-red-500 text-white font-semibold disabled:opacity-50">Reject</button>
       </div>
+      {!allowed && <p className="text-amber-300/70">You are not an approver for this stage.</p>}
       {message && <p role="alert" className="text-red-400">{message}</p>}
     </div>
   )
@@ -160,6 +166,22 @@ function RunDetail({ run, onChanged }: { run: PipelineRun; onChanged?: () => voi
       </div>
       {run.commitMessage && (
         <div className="text-xs text-slate-400 bg-slate-900/40 rounded-lg px-3 py-2 mb-4 font-mono">{run.commitMessage}</div>
+      )}
+      {run.pullRequest && (
+        <div className="mb-4 flex flex-wrap items-center gap-2 text-xs text-slate-300">
+          <span>
+            Pull request #{run.pullRequest.number}
+            {run.pullRequest.title ? `: ${run.pullRequest.title}` : ''} → <span className="font-mono">{run.pullRequest.targetBranch}</span>
+          </span>
+          {run.pullRequest.url && /^https?:\/\//i.test(run.pullRequest.url) && (
+            <a href={run.pullRequest.url} target="_blank" rel="noreferrer" className="text-emerald-400 underline hover:text-emerald-300">Open</a>
+          )}
+        </div>
+      )}
+      {run.untrusted && (
+        <div className="mb-4 p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-300">
+          Untrusted fork build{run.pullRequest?.sourceRepo ? ` from ${run.pullRequest.sourceRepo}` : ''}: vault secrets were withheld and deploy stages were skipped.
+        </div>
       )}
       {run.error && (
         <div className="mb-4 p-3 rounded-lg bg-red-500/10 border border-red-500/20 text-xs text-red-400">{run.error}</div>

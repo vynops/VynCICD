@@ -9,6 +9,9 @@ import { deployStageProblems } from '@/lib/clusters'
 
 export type RunContext = Pick<PipelineRun,
   'repoFullName' | 'branch' | 'commit' | 'commitSha' | 'commitMessage' | 'author' | 'authorEmail' | 'trigger' | 'cloneUrl' | 'provider'>
+  & Partial<Pick<PipelineRun, 'pullRequest' | 'untrusted'>>
+
+const UNTRUSTED_DEPLOY_LOG = 'Skipped: deploy stages never run for pull requests from forks (untrusted code).'
 
 export interface StartOptions {
   /** Repository definition already resolved by the caller (e.g. to check protected environments first). */
@@ -79,6 +82,7 @@ export async function startPipelineRun(pipeline: Pipeline, context: RunContext, 
       ...(s.cache ? { cache: s.cache } : {}),
       ...(s.reports ? { reports: s.reports } : {}),
       ...(stageExecutor === 'kubernetes' ? { executor: 'kubernetes' as const } : {}),
+      ...(context.untrusted && s.type === 'deploy' ? { status: 'skipped' as const, logs: [UNTRUSTED_DEPLOY_LOG] } : {}),
     }
   })
 

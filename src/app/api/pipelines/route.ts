@@ -6,6 +6,8 @@ import { deployEnvironments, deployStageProblems, normalizeStages } from '@/lib/
 import { validateCron, withScheduleTrigger } from '@/lib/cron'
 import { DEFAULT_DEFINITION_PATH, pipelineEngineFields, stageEngineProblems, type PipelineEngineInput } from '@/lib/pipeline-spec'
 import { stageGraphProblems } from '@/lib/stage-graph'
+import { loadTeams } from '@/lib/team-store'
+import { applyPipelineExtras, parsePipelineExtras } from '@/lib/pipeline-extras'
 import crypto from 'crypto'
 
 export async function GET(req: NextRequest) {
@@ -60,6 +62,11 @@ export async function POST(req: NextRequest) {
     recordAuditBestEffort(auth.id, 'pipeline.create', 'failed', 'reason=repository_not_found', req)
     return NextResponse.json({ error: 'repo not found' }, { status: 404 })
   }
+  const extras = parsePipelineExtras(body as Record<string, unknown>, () => new Set(loadTeams().map(t => t.id)))
+  if ('error' in extras) {
+    recordAuditBestEffort(auth.id, 'pipeline.create', 'failed', 'reason=invalid_extras', req)
+    return NextResponse.json({ error: extras.error }, { status: 400 })
+  }
 
   const schedule = typeof body.schedule === 'string' ? body.schedule.trim() : ''
   const scheduleError = schedule ? validateCron(schedule) : null
@@ -85,14 +92,15 @@ export async function POST(req: NextRequest) {
   }
 
   const now = new Date().toISOString()
-  const pipeline: Pipeline = {
+  const { triggerOn: validatedTriggers, ...otherExtras } = extras.value
+  const pipeline: Pipeline = applyPipelineExtras({
     id: `p-${crypto.randomUUID().slice(0, 8)}`,
     name,
     repoId,
     repoFullName: repo.fullName,
     executionMode: executionMode === 'jenkinsfile' || executionMode === 'argocd' ? executionMode : 'native',
     branch,
-    triggerOn: withScheduleTrigger(triggerOn ?? ['push'], !!schedule),
+    triggerOn: withScheduleTrigger(validatedTriggers ?? triggerOn ?? ['push'], !!schedule),
     ...(schedule ? { schedule } : {}),
     stages: cleanStages,
     environments: isNative ? deployEnvironments(cleanStages) : environments ?? [],
@@ -104,7 +112,7 @@ export async function POST(req: NextRequest) {
     ...(fromRepo ? { definitionSource: 'repo' as const, definitionPath: engine.fields.definitionPath ?? DEFAULT_DEFINITION_PATH } : {}),
     ...(isNative && engine.fields.runsOn?.length ? { runsOn: engine.fields.runsOn } : {}),
     ...(isNative && engine.fields.executor ? { executor: engine.fields.executor } : {}),
-  }
+  } as Pipeline, otherExtras)
 
   const pipelines = loadPipelines()
   pipelines.push(pipeline)
