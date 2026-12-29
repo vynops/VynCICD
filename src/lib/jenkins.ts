@@ -73,12 +73,37 @@ function jobPath(job: string) {
   return job.split('/').map(encodeURIComponent).join('/').replace(/%2F/g, '/')
 }
 
-/** Browser URL of a job as reported by Jenkins (uses Jenkins' own public "Jenkins URL"). */
-export async function getJenkinsJobUrl(job: string) {
-  const response = await request(`/job/${jobPath(job)}/api/json?tree=url`)
-  const data = await response.json() as { url?: string }
+export interface JenkinsJobInfo {
+  url: string
+  definition: 'inline' | 'scm' | 'unknown'
+  scmUrl?: string
+  scmBranch?: string
+  scriptPath?: string
+}
+
+function xmlValue(xml: string, tag: string) {
+  const raw = xml.match(new RegExp(`<${tag}>([^<]*)</${tag}>`))?.[1]
+  return raw?.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&').trim() || undefined
+}
+
+/** Job browser URL (Jenkins' own public "Jenkins URL") and where its pipeline script comes from. */
+export async function getJenkinsJob(job: string): Promise<JenkinsJobInfo> {
+  const path = `/job/${jobPath(job)}`
+  const data = await (await request(`${path}/api/json?tree=url`)).json() as { url?: string }
   if (!data.url) throw new Error('Jenkins did not return a job URL.')
-  return data.url
+  const xml = await (await request(`${path}/config.xml`)).text()
+  const definitionClass = xml.match(/<definition class="([^"]+)"/)?.[1] ?? ''
+  if (definitionClass.endsWith('.CpsFlowDefinition')) return { url: data.url, definition: 'inline' }
+  if (definitionClass.endsWith('.CpsScmFlowDefinition')) {
+    const definition = xml.slice(xml.indexOf('<definition'))
+    return {
+      url: data.url, definition: 'scm',
+      scmUrl: xmlValue(definition, 'url'),
+      scmBranch: xmlValue(definition.slice(definition.indexOf('<branches')), 'name'),
+      scriptPath: xmlValue(definition, 'scriptPath'),
+    }
+  }
+  return { url: data.url, definition: 'unknown' }
 }
 
 export async function triggerJenkinsJob(job: string, parameters: Record<string, string>) {

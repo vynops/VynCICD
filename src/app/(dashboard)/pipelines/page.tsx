@@ -97,10 +97,16 @@ function DeployTargetPanel({ pipelineId }: { pipelineId: string }) {
         <>
           <div className="grid grid-cols-2 gap-3">
             <TargetRow label="Jenkins job" value={data.job} href={data.jobUrl} />
-            <TargetRow label="Jenkinsfile" value={data.jenkinsfilePath} href={data.jenkinsfileUrl} />
+            {data.scriptSource === 'inline' && <TargetRow label="Pipeline script" value="Inline in the Jenkins job (not in Git)" href={data.configureUrl} />}
+            {data.scriptSource === 'scm' && <TargetRow label={`Jenkinsfile${data.scriptBranch ? ` @ ${data.scriptBranch}` : ''}`} value={data.jenkinsfileUrl ? data.jenkinsfilePath : `${data.jenkinsfilePath} in ${data.scriptRepo ?? 'unknown repo'}`} href={data.jenkinsfileUrl} />}
+            {data.scriptSource === 'unknown' && <TargetRow label="Pipeline script" value="Unknown" />}
           </div>
           <p className={cn('mt-2 text-[10px]', data.jobError ? 'text-amber-400' : 'text-slate-500')}>
-            {data.jobError ? `Jenkins job link unavailable: ${data.jobError}` : 'The Jenkinsfile and its Jenkins credentials decide the cluster and namespace; VynCICD does not control them.'}
+            {data.jobError
+              ? `Jenkins job details unavailable: ${data.jobError}`
+              : data.scriptSource === 'inline'
+                ? 'The script is stored in the job\'s configuration in Jenkins. It and its Jenkins credentials decide the cluster and namespace; VynCICD does not control them.'
+                : 'The Jenkinsfile and its Jenkins credentials decide the cluster and namespace; VynCICD does not control them.'}
           </p>
         </>
       )}

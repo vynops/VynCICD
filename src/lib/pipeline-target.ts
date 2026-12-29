@@ -1,5 +1,6 @@
 import type { Pipeline, Repository } from '@/lib/data-store'
 import type { ArgoApplicationStatus } from '@/lib/argocd'
+import type { JenkinsJobInfo } from '@/lib/jenkins'
 import { resolveDeployTarget } from '@/lib/clusters'
 
 export type PipelineTarget =
@@ -10,7 +11,11 @@ export type PipelineTarget =
       source?: { repoURL?: string; path?: string; targetRevision?: string }
       sync?: string; health?: string
     }
-  | { mode: 'jenkinsfile'; job?: string; jobUrl?: string; jobError?: string; jenkinsfilePath: string; jenkinsfileUrl?: string }
+  | {
+      mode: 'jenkinsfile'; job?: string; jobUrl?: string; jobError?: string
+      scriptSource: 'inline' | 'scm' | 'unknown'; configureUrl?: string
+      jenkinsfilePath?: string; scriptRepo?: string; scriptBranch?: string; jenkinsfileUrl?: string
+    }
 
 const IN_CLUSTER = 'https://kubernetes.default.svc'
 
@@ -30,10 +35,16 @@ export function repoFileUrl(repo: Repository | undefined, branch: string, filePa
 }
 
 export interface TargetDeps {
-  repo?: Repository
+  repos?: Repository[]
   giteaUrl?: string
   getArgoApplication: (name: string) => Promise<ArgoApplicationStatus>
-  getJenkinsJobUrl: (job: string) => Promise<string>
+  getJenkinsJob: (job: string) => Promise<JenkinsJobInfo>
+}
+
+/** The VynCICD repository a Git remote URL points to, matched by owner/name (remote hosts may be internal addresses). */
+function repoForRemote(remote: string | undefined, repos: Repository[]) {
+  const tail = remote?.replace(/\.git$/, '').replace(/\/$/, '').toLowerCase()
+  return tail ? repos.find(r => tail.endsWith(`/${r.fullName.toLowerCase()}`) || tail.endsWith(`:${r.fullName.toLowerCase()}`)) : undefined
 }
 
 /** Where a pipeline deploys: VynCICD environments for native pipelines, read-only external targets otherwise. */
@@ -57,15 +68,22 @@ export async function describePipelineTarget(pipeline: Pipeline, deps: TargetDep
     }
   }
   if (mode === 'jenkinsfile') {
-    const jenkinsfilePath = pipeline.jenkinsfilePath || 'Jenkinsfile'
-    const result: PipelineTarget = {
-      mode, job: pipeline.jenkinsJob, jenkinsfilePath,
-      jenkinsfileUrl: repoFileUrl(deps.repo, pipeline.branch, jenkinsfilePath, deps.giteaUrl),
+    if (!pipeline.jenkinsJob) return { mode, scriptSource: 'unknown', jobError: 'No Jenkins job configured.' }
+    try {
+      const job = await deps.getJenkinsJob(pipeline.jenkinsJob)
+      const base = { mode, job: pipeline.jenkinsJob, jobUrl: job.url } as const
+      if (job.definition === 'inline') return { ...base, scriptSource: 'inline', configureUrl: `${job.url.replace(/\/$/, '')}/configure` }
+      if (job.definition !== 'scm') return { ...base, scriptSource: 'unknown' }
+      const path = job.scriptPath || 'Jenkinsfile'
+      const repo = repoForRemote(job.scmUrl, deps.repos ?? [])
+      const branch = job.scmBranch?.replace(/^(\*\/|refs\/heads\/)/, '')
+      return {
+        ...base, scriptSource: 'scm', jenkinsfilePath: path, scriptRepo: job.scmUrl, scriptBranch: branch,
+        jenkinsfileUrl: repoFileUrl(repo, branch ?? '', path, deps.giteaUrl),
+      }
+    } catch (e) {
+      return { mode, job: pipeline.jenkinsJob, scriptSource: 'unknown', jobError: e instanceof Error ? e.message : String(e) }
     }
-    if (pipeline.jenkinsJob) {
-      try { result.jobUrl = await deps.getJenkinsJobUrl(pipeline.jenkinsJob) } catch (e) { result.jobError = e instanceof Error ? e.message : String(e) }
-    }
-    return result
   }
   return {
     mode: 'native',

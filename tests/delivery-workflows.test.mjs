@@ -551,7 +551,7 @@ test('pipeline deploy target resolves native environments and reads Argo CD/Jenk
       spec: { project: 'p', destination: { server: 'https://kubernetes.default.svc', namespace: 'web' }, source: { repoURL: 'http://g/r.git', path: 'k8s' } },
       status: { sync: { status: 'Synced' }, health: { status: 'Healthy' } },
     }),
-    getJenkinsJobUrl: async () => { throw new Error('down') },
+    getJenkinsJob: async () => { throw new Error('down') },
   }
 
   // Native: the stale per-stage clusterName is ignored; the environment's cluster is reported.
@@ -573,10 +573,21 @@ test('pipeline deploy target resolves native environments and reads Argo CD/Jenk
   assert.equal(argoDown.ok, false)
   assert.match(argoDown.error, /403/)
 
-  const repo = { provider: 'gitea', fullName: 'lab/api', defaultBranch: 'main', cloneUrl: 'http://g:3300/lab/api.git' }
-  const jenkins = await describePipelineTarget({ executionMode: 'jenkinsfile', jenkinsJob: 'j', branch: '**', stages: [] }, { ...deps, repo })
-  assert.equal(jenkins.jenkinsfileUrl, 'http://g:3300/lab/api/src/branch/main/Jenkinsfile')
-  assert.match(jenkins.jobError, /down/)
+  // Jenkins: link the Jenkinsfile only when the job really loads it from Git (matched by owner/name, not internal host).
+  const jp = { executionMode: 'jenkinsfile', jenkinsJob: 'j', jenkinsfilePath: 'Jenkinsfile', stages: [] }
+  const repos = [{ provider: 'gitea', fullName: 'lab/api', defaultBranch: 'main' }]
+  const job = info => ({ ...deps, repos, giteaUrl: 'http://g:3300', getJenkinsJob: async () => ({ url: 'http://j:8080/job/j/', ...info }) })
+  const inline = await describePipelineTarget(jp, job({ definition: 'inline' }))
+  assert.equal(inline.scriptSource, 'inline')
+  assert.equal(inline.configureUrl, 'http://j:8080/job/j/configure')
+  assert.equal(inline.jenkinsfileUrl, undefined)
+  const scm = await describePipelineTarget(jp, job({ definition: 'scm', scmUrl: 'http://172.20.0.8:3000/lab/api.git', scmBranch: '*/dev', scriptPath: 'ci/Jenkinsfile' }))
+  assert.equal(scm.jenkinsfileUrl, 'http://g:3300/lab/api/src/branch/dev/ci/Jenkinsfile')
+  const foreign = await describePipelineTarget(jp, job({ definition: 'scm', scmUrl: 'http://x/other/repo.git', scriptPath: 'Jenkinsfile' }))
+  assert.equal(foreign.jenkinsfileUrl, undefined)
+  const down = await describePipelineTarget(jp, deps)
+  assert.equal(down.scriptSource, 'unknown')
+  assert.match(down.jobError, /down/)
   assert.equal(repoFileUrl({ provider: 'github', fullName: 'o/r', defaultBranch: 'main' }, 'dev', 'ci/Jenkinsfile'), 'https://github.com/o/r/blob/dev/ci/Jenkinsfile')
   assert.equal(repoFileUrl({ provider: 'gitea', fullName: 'o/r' }, 'main', 'Jenkinsfile'), undefined)
 })
