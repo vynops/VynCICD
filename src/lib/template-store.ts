@@ -36,7 +36,10 @@ export type TemplateResult = { ok: true; template: PipelineTemplate; version?: T
  * Publish a version. Creates the template when `name` is new (kind/description required then).
  * Versions must be valid semver, unique and higher than every published version.
  */
-export function publishTemplateVersion(templates: PipelineTemplate[], body: unknown, actor: string, now = new Date().toISOString()): TemplateResult {
+export function publishTemplateVersion(
+  templates: PipelineTemplate[], body: unknown, actor: string, now = new Date().toISOString(),
+  owner?: { userId: string; ownerTeams: string[] },
+): TemplateResult {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return { ok: false, error: 'Invalid template details.', status: 400 }
   const b = body as Record<string, unknown>
   const name = typeof b.name === 'string' ? b.name.trim() : ''
@@ -69,6 +72,8 @@ export function publishTemplateVersion(templates: PipelineTemplate[], body: unkn
       id: crypto.randomUUID(), name, kind,
       description: typeof b.description === 'string' ? b.description.trim().slice(0, 500) : '',
       versions: [], createdAt: now, updatedAt: now,
+      ...(owner?.ownerTeams.length ? { ownerTeams: owner.ownerTeams } : {}),
+      ...(owner ? { createdById: owner.userId } : {}),
     }
     templates.push(template)
   } else if (typeof b.description === 'string') {

@@ -31,6 +31,10 @@ export interface PipelineTemplate {
   versions: TemplateVersion[]
   deprecated?: boolean
   deprecationMessage?: string
+  /** Teams whose members (and admins) may publish or deprecate versions. */
+  ownerTeams?: string[]
+  /** User who created the template; manages it while it has no owner teams. */
+  createdById?: string
   createdAt: string
   updatedAt: string
 }

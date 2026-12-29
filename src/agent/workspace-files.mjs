@@ -4,7 +4,7 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
-  closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync,
+  closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync,
   utimesSync, writeFileSync, createWriteStream,
 } from 'node:fs'
 import path from 'node:path'
@@ -129,8 +129,33 @@ export async function createTarball(workDir, relPaths, outFile, maxBytes) {
   return size
 }
 
-export async function extractTarball(file, workDir) {
+/**
+ * Extract a gzip tarball into workDir. With `noLinks`, archives containing symbolic or hard links are
+ * refused: a link extracted from untrusted content could point outside workDir, and a later member (or a
+ * later archive extracted into the same directory) would then be written through it onto the runner host.
+ */
+export async function extractTarball(file, workDir, { noLinks = false } = {}) {
+  if (noLinks) {
+    const { stdout } = await execFileAsync('tar', ['-tvzf', file], { timeout: TAR_TIMEOUT_MS, maxBuffer: 64 * MB })
+    if (String(stdout).split('\n').some(line => line[0] === 'l' || line[0] === 'h')) {
+      throw new Error('archive contains symbolic or hard links, which are not allowed for untrusted runs')
+    }
+  }
   await execFileAsync('tar', ['--no-same-owner', '-xzf', file, '-C', workDir], { timeout: TAR_TIMEOUT_MS, maxBuffer: 4 * MB })
+}
+
+/** True when `rel` inside workDir is a regular file (not a symlink) whose real path stays inside workDir. */
+function containedRegularFile(workDir, rel, maxBytes) {
+  try {
+    const full = path.join(workDir, rel)
+    const s = lstatSync(full)
+    if (!s.isFile() || s.size > maxBytes) return false
+    const root = realpathSync(workDir)
+    const real = realpathSync(full)
+    return real === root || real.startsWith(root + path.sep)
+  } catch {
+    return false
+  }
 }
 
 export function sha256File(file) {
@@ -201,9 +226,8 @@ export async function uploadStageArtifacts(api, { run, stage, workDir, tmpDir, m
 export async function uploadJunitReports(api, { run, stage, workDir }) {
   const pattern = stage.reports?.junit
   if (!pattern) return []
-  const files = expandGlobs(workDir, [pattern]).filter(f => {
-    try { const s = statSync(path.join(workDir, f)); return s.isFile() && s.size <= JUNIT_MAX_BYTES } catch { return false }
-  }).slice(0, 50)
+  // lstat + realpath: a report path that is a symlink (e.g. committed by a fork) must not upload runner files.
+  const files = expandGlobs(workDir, [pattern]).filter(f => containedRegularFile(workDir, f, JUNIT_MAX_BYTES)).slice(0, 50)
   if (!files.length) return [`[reports] no JUnit files matched ${pattern}`]
   const lines = []
   let last = null
@@ -232,8 +256,7 @@ export async function restoreStageArtifacts(api, { run, stageNames, workDir, tmp
     try {
       await downloadFile(api, `/api/runner/artifacts?runId=${encodeURIComponent(run.id)}&id=${encodeURIComponent(artifact.id)}`, out)
       if (sha256File(out) !== artifact.sha256) throw new Error(`checksum mismatch for ${artifact.stage}/${artifact.name}`)
-      await extractTarball(out, workDir)
-      lines.push(`[artifacts] restored ${artifact.stage}/${artifact.name}`)
+      await extractTarball(out, workDir, { noLinks: run.untrusted === true })
     } finally {
       rmSync(out, { force: true })
     }

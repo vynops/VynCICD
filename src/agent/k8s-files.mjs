@@ -31,6 +31,8 @@ export async function runK8sStageWithFiles({ run, stage, deps = [], api, cacheDi
   const inDir = path.join(root, 'in')
   const keyDir = path.join(root, 'key')
   const outDir = path.join(root, 'out')
+  // Build code in a fork's pod controls what is copied back; links in it could reach runner-host files.
+  const noLinks = run?.untrusted === true
   const cleanup = () => rmSync(root, { recursive: true, force: true })
   let cacheState = null
 
@@ -44,7 +46,7 @@ export async function runK8sStageWithFiles({ run, stage, deps = [], api, cacheDi
         try {
           // hashFiles() inputs live in the cloned repository inside the pod.
           const patterns = hashFilesPatterns(stage.cache.key)
-          if (patterns.length) await pod.pull(matchFileList(await pod.list(), patterns), keyDir, maxBytes)
+          if (patterns.length) await pod.pull(matchFileList(await pod.list(), patterns), keyDir, maxBytes, { noLinks })
           mkdirSync(keyDir, { recursive: true })
           cacheState = await restoreCache({ cacheDir, run, stage, workDir: inDir, keyDir, env })
           onLines([cacheState.hit ? `[cache] restored ${cacheState.key}` : `[cache] miss for ${cacheState.key}`])
@@ -58,7 +60,7 @@ export async function runK8sStageWithFiles({ run, stage, deps = [], api, cacheDi
       if (!outputs.length) return
       const wanted = matchFileList(await pod.list(), outputs)
       if (!wanted.length) return
-      await pod.pull(wanted, outDir, maxBytes)
+      await pod.pull(wanted, outDir, maxBytes, { noLinks })
       onLines([`[k8s] collected ${wanted.length} output path(s) from the build pod`])
     },
   }

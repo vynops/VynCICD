@@ -326,8 +326,8 @@ export function podFiles(config, podName, { signal, tmpDir }) {
         rmSync(archive, { force: true })
       }
     },
-    /** Copy workspace-relative paths out of the pod into localDir. */
-    async pull(relPaths, localDir, maxBytes) {
+    /** Copy workspace-relative paths out of the pod into localDir. `noLinks` refuses symlinks/hardlinks. */
+    async pull(relPaths, localDir, maxBytes, { noLinks = false } = {}) {
       const paths = relPaths.filter(p => !p.includes('\n'))
       if (!paths.length) return 0
       mkdirSync(localDir, { recursive: true })
@@ -339,7 +339,7 @@ export function podFiles(config, podName, { signal, tmpDir }) {
         })
         if (res.overflow) throw new Error(`outputs exceed the ${Math.round(maxBytes / 1048576)} MB limit`)
         if (res.code !== 0) throw new Error(`copying outputs from the pod failed: ${res.stderr.trim().slice(0, 300)}`)
-        await extractTarball(archive, localDir)
+        await extractTarball(archive, localDir, { noLinks })
         return paths.length
       } finally {
         rmSync(archive, { force: true })

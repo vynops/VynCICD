@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import { requireRole } from '@/lib/auth'
 import { recordAuditBestEffort } from '@/lib/audit-store'
 import { loadTemplates, saveTemplates, setTemplateDeprecation } from '@/lib/template-store'
+import { loadTeamRefs } from '@/lib/team-store'
+import { templateEditProblem } from '@/lib/access'
 
 // GET /api/templates/:id — one template with all versions (id or name).
 export async function GET(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -32,6 +34,11 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
   if (!template) {
     recordAuditBestEffort(auth.id, 'template.deprecate', 'failed', `template=${id};reason=not_found`, req)
     return NextResponse.json({ error: 'Template not found.' }, { status: 404 })
+  }
+  const problem = templateEditProblem(auth, template, loadTeamRefs())
+  if (problem) {
+    recordAuditBestEffort(auth.id, 'template.deprecate', 'denied', `template=${template.name};reason=not_owner`, req)
+    return NextResponse.json({ error: problem }, { status: 403 })
   }
   const result = setTemplateDeprecation(template, body)
   if (!result.ok) {

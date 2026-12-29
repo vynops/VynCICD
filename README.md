@@ -1004,6 +1004,12 @@ Admins and editors publish shared stage sets and whole pipelines on the
 only be deprecated, never edited: publish a higher version instead. Ranges and
 `latest` skip deprecated versions; an exact pin still resolves (with a warning).
 
+Templates are owned: a new template belongs to the creating editor's teams (or
+the `ownerTeams` ids sent when publishing). Only admins and members of the
+owner teams can publish further versions or deprecate it. A template with no
+owner team is managed only by its creator and admins, because a new version
+runs inside every pipeline that uses it, with that pipeline's secrets.
+
 Use a `stages` template as one entry of `stages:` in `.vyncicd.yml` (or as a
 "uses" stage in a UI pipeline). Its stages are named `<name>-<stage>` (default
 name: the template name) and `needs:` on the entry means "after all of its

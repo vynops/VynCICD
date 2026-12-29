@@ -39,6 +39,38 @@ function teamNames(teamIds: string[], teams: TeamRef[]): string {
   return teamIds.map(id => teams.find(t => t.id === id)?.name ?? id).join(', ')
 }
 
+/**
+ * Why the actor may not publish or deprecate versions of this template, or null when allowed. Stricter than
+ * pipelines: a template runs inside every pipeline that uses it, with those pipelines' secrets and
+ * environments, so an unowned template is managed only by its creator or an admin.
+ */
+export function templateEditProblem(
+  actor: Actor, template: { name: string; ownerTeams?: string[]; createdById?: string }, teams: TeamRef[],
+): string | null {
+  if (actor.role === 'admin') return null
+  if (actor.role !== 'editor') return 'Viewers have read-only access.'
+  if (template.ownerTeams?.length) {
+    if (isTeamMember(actor, template.ownerTeams, teams)) return null
+    return `Template "${template.name}" is owned by ${teamNames(template.ownerTeams, teams)}; only admins or members of those teams can publish or deprecate versions.`
+  }
+  if (template.createdById && template.createdById === actor.id) return null
+  return `Template "${template.name}" has no owner team; only an admin or its creator can publish or deprecate versions.`
+}
+
+/** Owner teams for a new template: the requested ones (an editor must belong to each), else the editor's own teams. */
+export function newTemplateOwnerTeams(actor: Actor, requested: unknown, teams: TeamRef[]): { ok: true; ownerTeams: string[] } | { ok: false; error: string } {
+  if (requested !== undefined && (!Array.isArray(requested) || !requested.every(t => typeof t === 'string'))) {
+    return { ok: false, error: 'ownerTeams must be a list of team ids.' }
+  }
+  const ids = Array.from(new Set((requested as string[] | undefined) ?? []))
+  for (const id of ids) {
+    if (!teams.some(t => t.id === id)) return { ok: false, error: `Unknown team "${id.slice(0, 60)}".` }
+    if (actor.role !== 'admin' && !isTeamMember(actor, [id], teams)) return { ok: false, error: 'Editors can only assign templates to teams they belong to.' }
+  }
+  if (ids.length || actor.role === 'admin') return { ok: true, ownerTeams: ids }
+  return { ok: true, ownerTeams: teams.filter(t => isTeamMember(actor, [t.id], teams)).map(t => t.id) }
+}
+
 /** Why the actor may not edit, trigger or cancel runs of this pipeline, or null when allowed. */
 export function pipelineEditProblem(actor: Actor, pipeline: Pick<Pipeline, 'name' | 'ownerTeams'>, teams: TeamRef[]): string | null {
   if (actor.role === 'admin') return null
