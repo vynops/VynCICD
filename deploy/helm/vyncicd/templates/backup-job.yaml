@@ -1,0 +1,68 @@
+{{- if and .Values.backup.enabled (not .Values.database.enabled) }}
+{{- $fullname := include "vyncicd.fullname" . -}}
+# Before every upgrade, archive the file-backed data volume with ops/backup/backup.mjs.
+# A failed backup fails the upgrade, so nothing changes without a fresh restore point.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $fullname }}-pre-upgrade-backup
+  labels:
+    {{- include "vyncicd.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 900
+  template:
+    metadata:
+      labels:
+        {{- include "vyncicd.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: backup
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "vyncicd.podSecurityContext" . | nindent 8 }}
+      {{- if eq .Values.persistence.data.accessMode "ReadWriteOnce" }}
+      # The data volume is ReadWriteOnce and mounted by the running app: run on the same node.
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  {{- include "vyncicd.selectorLabels" . | nindent 18 }}
+                  app.kubernetes.io/component: app
+      {{- end }}
+      containers:
+        - name: backup
+          image: {{ include "vyncicd.appImage" . | quote }}
+          imagePullPolicy: {{ .Values.app.image.pullPolicy }}
+          workingDir: /app
+          command: ["node", "ops/backup/backup.mjs", "backup", "--data", "/app/data", "--out", "/snapshots", "--keep", {{ .Values.backup.keep | quote }}]
+          securityContext:
+            {{- include "vyncicd.containerSecurityContext" (dict "root" . "readOnly" true) | nindent 12 }}
+          resources:
+            {{- toYaml .Values.backup.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+              readOnly: true
+            - name: snapshots
+              mountPath: /snapshots
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "vyncicd.dataClaim" . }}
+            readOnly: true
+        - name: snapshots
+          persistentVolumeClaim:
+            claimName: {{ .Values.backup.existingClaim | default (printf "%s-snapshots" $fullname) }}
+{{- end }}

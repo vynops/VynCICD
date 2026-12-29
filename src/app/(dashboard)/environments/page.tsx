@@ -5,11 +5,26 @@ import { useState } from 'react'
 import { Layers, Lock, Plus, Trash2, X, Loader2, ExternalLink, Server, RefreshCw, AlertTriangle, CheckCircle2 } from 'lucide-react'
 import { timeAgo, cn } from '@/lib/utils'
 import { fetchList } from '@/lib/fetch-json'
-import type { Cluster, Environment, EnvType } from '@/lib/data-store'
+import type { Cluster, Deployment, Environment, EnvType } from '@/lib/data-store'
 import SecretsPanel from '@/components/SecretsPanel'
 
 type EnvironmentView = Environment & { deployReady?: boolean; deployProblem?: string }
 type ClusterView = Cluster & { ready: boolean }
+
+/** The live (latest, not rolled back) deployment of each pipeline, grouped by environment. */
+function currentByEnvironment(deployments: Deployment[]): Map<string, Deployment[]> {
+  const seen = new Set<string>()
+  const out = new Map<string, Deployment[]>()
+  const sorted = [...deployments].sort((a, b) => Date.parse(b.deployedAt) - Date.parse(a.deployedAt))
+  for (const d of sorted) {
+    if (d.status === 'rolled_back' || d.rolledBack) continue
+    const key = `${d.environment}|${d.pipelineId ?? `${d.repoFullName}/${d.pipelineName}`}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.set(d.environment, [...(out.get(d.environment) ?? []), d])
+  }
+  return out
+}
 
 const inputCls = 'w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white placeholder-slate-600 focus:outline-none focus:border-emerald-500/50'
 
@@ -21,11 +36,12 @@ const TYPE_COLOR: Record<EnvType, string> = {
   custom:      'text-slate-400 bg-slate-500/10 border-slate-700/30',
 }
 
-function EnvModal({ env, clusters, onClose, onSave }: { env?: Environment; clusters: ClusterView[]; onClose: () => void; onSave: () => void }) {
+function EnvModal({ env, envs, clusters, onClose, onSave }: { env?: Environment; envs: Environment[]; clusters: ClusterView[]; onClose: () => void; onSave: () => void }) {
   const [name, setName] = useState(env?.name ?? '')
   const [type, setType] = useState<EnvType>(env?.type ?? 'development')
   const [url, setUrl] = useState(env?.url ?? '')
   const [clusterName, setClusterName] = useState(env?.clusterName ?? '')
+  const [promotesTo, setPromotesTo] = useState(env?.promotesTo ?? '')
   const [isProtected, setIsProtected] = useState(env?.protected ?? false)
   const [requiresApproval, setRequiresApproval] = useState(env?.requiresApproval ?? false)
   const [approvers, setApprovers] = useState(env?.approvers?.join(', ') ?? '')
@@ -39,6 +55,7 @@ function EnvModal({ env, clusters, onClose, onSave }: { env?: Environment; clust
     const body = {
       name, type, url: url || undefined,
       clusterName,
+      promotesTo: promotesTo || undefined,
       requiresApproval, approvers: approvers.split(',').map(s => s.trim()).filter(Boolean),
       protected: isProtected,
     }
@@ -107,6 +124,15 @@ function EnvModal({ env, clusters, onClose, onSave }: { env?: Environment; clust
                 ? 'No clusters registered yet — add one in the Clusters section first.'
                 : 'Deploy stages for this environment use this cluster. The namespace comes from each deployment manifest.'}
             </p>
+          </div>
+          <div>
+            <label className="text-[11px] text-slate-400 block mb-1.5">Promotes to (optional)</label>
+            <select value={promotesTo} onChange={e => setPromotesTo(e.target.value)} className={inputCls}>
+              <option value="">— end of the promotion path —</option>
+              {envs.filter(e => e.id !== env?.id).map(e => <option key={e.id} value={e.name}>{e.name}</option>)}
+              {promotesTo && !envs.some(e => e.name === promotesTo) && <option value={promotesTo} disabled>{promotesTo} (not found)</option>}
+            </select>
+            <p className="mt-1 text-[10px] text-slate-600">Healthy deployments here can be promoted to this environment with the same image digest (e.g. dev → staging → prod). Its approval rules still apply.</p>
           </div>
           <label className="flex items-center gap-3 cursor-pointer">
             <input type="checkbox" checked={isProtected} onChange={e => setIsProtected(e.target.checked)} className="w-4 h-4 rounded border-slate-700 bg-slate-900 text-emerald-500 focus:ring-emerald-500/30" />
@@ -235,6 +261,8 @@ function ClustersPanel({ clusters, envs, onChange }: { clusters: ClusterView[]; 
 export default function EnvironmentsPage() {
   const { data: envs, error: envsError, mutate } = useSWR<EnvironmentView[]>('/api/environments', fetchList)
   const { data: clusters = [], mutate: mutateClusters } = useSWR<ClusterView[]>('/api/clusters', fetchList)
+  const { data: deployments = [] } = useSWR<Deployment[]>('/api/deployments?limit=200', fetchList)
+  const current = currentByEnvironment(deployments)
   const [editEnv, setEditEnv] = useState<Environment | null>(null)
   const [showNew, setShowNew] = useState(false)
   const [actionError, setActionError] = useState('')
@@ -258,7 +286,7 @@ export default function EnvironmentsPage() {
   return (
     <div className="space-y-4 max-w-screen-xl">
       {(showNew || editEnv) && (
-        <EnvModal env={editEnv ?? undefined} clusters={clusters} onClose={() => { setShowNew(false); setEditEnv(null) }} onSave={() => mutate()} />
+        <EnvModal env={editEnv ?? undefined} envs={envs ?? []} clusters={clusters} onClose={() => { setShowNew(false); setEditEnv(null) }} onSave={() => mutate()} />
       )}
       {envsError && <div role="alert" className="rounded-lg border border-red-500/20 bg-red-500/10 p-3 text-xs text-red-400">Environments could not be loaded. Refresh to try again.</div>}
       {actionError && <div role="alert" className="rounded-lg border border-red-500/20 bg-red-500/10 p-3 text-xs text-red-400">{actionError}</div>}
@@ -310,6 +338,15 @@ export default function EnvironmentsPage() {
               {env.approvers.length > 0 && (
                 <div className="text-slate-500">Approvers: <span className="text-white">{env.approvers.join(', ')}</span></div>
               )}
+              {env.promotesTo && (
+                <div className="text-slate-500">Promotes to: <span className="text-white">{env.promotesTo}</span></div>
+              )}
+              {(current.get(env.name) ?? []).map(d => (
+                <div key={d.id} className="rounded-lg bg-slate-900/60 border border-slate-800 px-2 py-1.5">
+                  <div className="text-slate-500">Current: <span className="text-white">{d.pipelineName}</span> <span className="font-mono text-slate-300">{d.version}</span> <span className="text-slate-600">· {d.deployTool ?? 'kubectl'} · {timeAgo(d.deployedAt)}</span></div>
+                  {d.image && <div className="font-mono text-[10px] text-slate-400 truncate" title={d.image}>{d.image}</div>}
+                </div>
+              ))}
               <a href={`/deployments?environment=${encodeURIComponent(env.name)}`} className="inline-flex text-emerald-400 hover:text-emerald-300 underline">
                 View deployments
               </a>

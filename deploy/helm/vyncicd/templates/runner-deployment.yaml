@@ -1,0 +1,92 @@
+{{- if .Values.runner.enabled }}
+{{- $fullname := include "vyncicd.fullname" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-runner
+  labels:
+    {{- include "vyncicd.labels" . | nindent 4 }}
+    app.kubernetes.io/component: runner
+spec:
+  replicas: {{ .Values.runner.replicas }}
+  selector:
+    matchLabels:
+      {{- include "vyncicd.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: runner
+  template:
+    metadata:
+      labels:
+        {{- include "vyncicd.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: runner
+      {{- with .Values.runner.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "vyncicd.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: runner
+          image: {{ include "vyncicd.runnerImage" . | quote }}
+          imagePullPolicy: {{ .Values.runner.image.pullPolicy }}
+          securityContext:
+            {{- include "vyncicd.containerSecurityContext" (dict "root" . "readOnly" .Values.runner.readOnlyRootFilesystem) | nindent 12 }}
+          env:
+            - name: VYNCICD_URL
+              value: {{ printf "http://%s:%v" $fullname .Values.service.port | quote }}
+            - name: RUNNER_WORKSPACE
+              value: /workspace
+            - name: POLL_INTERVAL_MS
+              value: {{ .Values.runner.pollIntervalMs | quote }}
+            - name: HOME
+              value: /home/node
+            {{- include "vyncicd.secretEnv" (dict "root" . "name" "RUNNER_SECRET" "key" .Values.secrets.keys.runnerSecret) | nindent 12 }}
+            {{- with .Values.runner.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.runner.resources | nindent 12 }}
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: home
+              mountPath: /home/node
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.kubeconfigs.existingSecret }}
+            - name: kubeconfigs
+              mountPath: {{ .Values.kubeconfigs.mountPath }}
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: workspace
+          emptyDir:
+            sizeLimit: {{ .Values.runner.workspaceSizeLimit }}
+        - name: home
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        {{- if .Values.kubeconfigs.existingSecret }}
+        - name: kubeconfigs
+          secret:
+            secretName: {{ .Values.kubeconfigs.existingSecret }}
+            defaultMode: 0440
+        {{- end }}
+      {{- with .Values.runner.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.runner.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.runner.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

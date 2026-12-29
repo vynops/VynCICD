@@ -6,12 +6,57 @@ import { useRouter, useSearchParams } from 'next/navigation'
 import { GitBranch, Play, ToggleLeft, ToggleRight, Plus, ChevronRight, X, Trash2, Pencil } from 'lucide-react'
 import { timeAgo, cn } from '@/lib/utils'
 import { fetchJson, fetchList } from '@/lib/fetch-json'
-import type { Pipeline, Repository, PipelineStage } from '@/lib/data-store'
+import type { Pipeline, Repository, PipelineStage, DeployTool } from '@/lib/data-store'
 import type { Environment } from '@/lib/data-store'
 import type { PipelineTarget } from '@/lib/pipeline-target'
 import SecretsPanel from '@/components/SecretsPanel'
 
 const STAGE_TYPES = ['run', 'test', 'build', 'scan', 'deploy', 'notify'] as const
+const STAGE_INPUT = 'w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white font-mono placeholder-slate-600 focus:outline-none focus:border-emerald-500'
+
+function parseSetLines(text: string): Record<string, string> | undefined {
+  const entries = text.split('\n').map(l => l.trim()).filter(l => l.includes('='))
+    .map(l => [l.slice(0, l.indexOf('=')).trim(), l.slice(l.indexOf('=') + 1).trim()] as const)
+    .filter(([k]) => k)
+  return entries.length ? Object.fromEntries(entries) : undefined
+}
+
+/** Helm deploy-stage fields. List/map fields keep their raw text locally so typing separators is not lost. */
+function HelmStageFields({ stage, onChange }: { stage: PipelineStage; onChange: (patch: Partial<PipelineStage>) => void }) {
+  const [valuesText, setValuesText] = useState((stage.valuesFiles ?? []).join('\n'))
+  const [setText, setSetText] = useState(Object.entries(stage.set ?? {}).map(([k, v]) => `${k}=${v}`).join('\n'))
+  return (
+    <div className="space-y-2">
+      <div className="grid grid-cols-2 gap-2">
+        <input className={STAGE_INPUT} placeholder="chart: ./charts/app or repo/chart" value={stage.chart ?? ''} onChange={e => onChange({ chart: e.target.value })} />
+        <input className={STAGE_INPUT} placeholder="chart version (repo/OCI charts)" value={stage.chartVersion ?? ''} onChange={e => onChange({ chartVersion: e.target.value || undefined })} />
+        <input className={STAGE_INPUT} placeholder="release name, e.g. myapp-{{env}}" value={stage.release ?? ''} onChange={e => onChange({ release: e.target.value })} />
+        <input className={STAGE_INPUT} placeholder="namespace" value={stage.namespace ?? ''} onChange={e => onChange({ namespace: e.target.value })} />
+        <input className={STAGE_INPUT} placeholder="timeout (default 5m)" value={stage.helmTimeout ?? ''} onChange={e => onChange({ helmTimeout: e.target.value || undefined })} />
+      </div>
+      <textarea
+        className={cn(STAGE_INPUT, 'resize-none')} rows={2}
+        placeholder={'values files, one per line, e.g.\nvalues-{{env}}.yaml'}
+        value={valuesText}
+        onChange={e => {
+          setValuesText(e.target.value)
+          const files = e.target.value.split(/[\n,]/).map(v => v.trim()).filter(Boolean)
+          onChange({ valuesFiles: files.length ? files : undefined })
+        }}
+      />
+      <textarea
+        className={cn(STAGE_INPUT, 'resize-none')} rows={2}
+        placeholder={'--set values, key=value per line, e.g.\nimage.repository=${VYNCICD_IMAGE_REPOSITORY}\nimage.digest=${VYNCICD_IMAGE_DIGEST}'}
+        value={setText}
+        onChange={e => { setSetText(e.target.value); onChange({ set: parseSetLines(e.target.value) }) }}
+      />
+      <p className="text-[10px] text-slate-500">
+        Runs <code>helm upgrade --install --atomic --wait</code>. <code>{'{{env}}'}</code> becomes the environment name; <code>{'${VAR}'}</code> in values uses pipeline variables.
+        Reference <code>{'${VYNCICD_IMAGE_REPOSITORY}'}</code>/<code>{'${VYNCICD_IMAGE_DIGEST}'}</code> so promotions and rollbacks deploy the pinned digest.
+      </p>
+    </div>
+  )
+}
 
 const STAGE_DEFAULTS: Record<string, Partial<PipelineStage>> = {
   lint:       { name: 'lint',       type: 'run',    run: 'echo "[lint] go vet..." && docker run --rm -v "$(pwd)":/app -w /app golang:1.22-alpine go vet ./...' },
@@ -72,7 +117,7 @@ function DeployTargetPanel({ pipelineId }: { pipelineId: string }) {
                 <div key={s.stage} className="bg-slate-900/50 rounded-lg p-3 text-xs">
                   <span className="text-white font-medium">{s.stage}</span>
                   {s.ok
-                    ? <span className="text-slate-300"> → <span className="text-emerald-400">{s.environment}</span>{s.protected ? ' (protected)' : ''} ⎈ <span className="text-cyan-400">{s.cluster}</span> <span className="text-slate-500">· namespace from manifest</span></span>
+                    ? <span className="text-slate-300"> → <span className="text-emerald-400">{s.environment}</span>{s.protected ? ' (protected)' : ''} ⎈ <span className="text-cyan-400">{s.cluster}</span> <span className="text-slate-500">· {s.tool ? `${s.tool}: ${s.source}` : 'namespace from manifest'}</span></span>
                     : <span className="text-amber-400"> — {s.problem}</span>}
                 </div>
               ))}
@@ -665,6 +710,16 @@ function PipelinesPageContent() {
                                   ? `Deploys to cluster ${target.clusterName}; namespace comes from the manifest.`
                                   : target.deployProblem}
                           </p>
+                          <select
+                            className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white focus:outline-none focus:border-emerald-500"
+                            value={stage.deployTool ?? 'kubectl'}
+                            onChange={e => updateStage(i, { deployTool: e.target.value === 'kubectl' ? undefined : e.target.value as DeployTool })}
+                          >
+                            <option value="kubectl">kubectl — apply the inline manifest</option>
+                            <option value="helm">helm — upgrade --install a chart</option>
+                            <option value="kustomize">kustomize — kubectl apply -k an overlay</option>
+                          </select>
+                          {(stage.deployTool ?? 'kubectl') === 'kubectl' && (
                           <textarea
                             className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-xs text-slate-300 font-mono placeholder-slate-600 focus:outline-none focus:border-emerald-500 resize-none"
                             rows={4}
@@ -672,6 +727,19 @@ function PipelinesPageContent() {
                             value={stage.manifest ?? ''}
                             onChange={e => updateStage(i, { manifest: e.target.value })}
                           />
+                          )}
+                          {stage.deployTool === 'helm' && <HelmStageFields stage={stage} onChange={patch => updateStage(i, patch)} />}
+                          {stage.deployTool === 'kustomize' && (
+                            <>
+                              <input
+                                className={STAGE_INPUT}
+                                placeholder="overlay directory, e.g. k8s/overlays/{{env}}"
+                                value={stage.overlay ?? ''}
+                                onChange={e => updateStage(i, { overlay: e.target.value })}
+                              />
+                              <p className="text-[10px] text-slate-500">Applied with <code>kubectl apply -k</code>; <code>{'{{env}}'}</code> becomes the environment name. Promotions and rollbacks pin the recorded image digests.</p>
+                            </>
+                          )}
                         </div>
                         )
                       })()}

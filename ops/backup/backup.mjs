@@ -21,6 +21,8 @@ function listFiles(dir, base = dir) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name)
     if (entry.isSymbolicLink()) continue
+    // Filesystem bookkeeping at the root of a mounted volume (e.g. a Kubernetes PVC); not VynCICD data.
+    if (dir === base && entry.isDirectory() && entry.name === 'lost+found') continue
     if (entry.isDirectory()) out.push(...listFiles(full, base))
     else if (entry.isFile() && !entry.name.endsWith('.tmp')) out.push(path.relative(base, full).split(path.sep).join('/'))
   }

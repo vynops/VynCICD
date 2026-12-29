@@ -2,6 +2,7 @@ import { addRun, updateRun, type Pipeline, type PipelineRun, type StageRun } fro
 import type { AppSettings } from '@/lib/settings-store'
 import { triggerJenkinsJob } from '@/lib/jenkins'
 import { syncArgoApplication } from '@/lib/argocd'
+import { pickDeployFields } from '@/lib/deploy-spec'
 
 export type RunContext = Pick<PipelineRun,
   'repoFullName' | 'branch' | 'commit' | 'commitSha' | 'commitMessage' | 'author' | 'authorEmail' | 'trigger' | 'cloneUrl' | 'provider'>
@@ -21,6 +22,7 @@ export async function startPipelineRun(pipeline: Pipeline, context: RunContext, 
     timeoutMinutes: s.timeoutMinutes ?? settings.defaultTimeoutMinutes,
     retryCount: s.retryCount ?? settings.defaultRetryCount,
     allowFailure: s.allowFailure,
+    ...pickDeployFields(s),
     status: 'pending',
     logs: [],
     retries: 0,

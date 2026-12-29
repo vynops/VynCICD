@@ -215,6 +215,7 @@ async function executeStage(run, stage, workDir, settings) {
   let exitCode = 0
   let durationMs = 0
   let skipped = false
+  let deploymentReport
   const timeoutMs = Math.max(1000, Number(stage.timeoutMinutes ?? settings.defaultTimeoutMinutes) * 60000)
 
   try {
@@ -246,6 +247,7 @@ async function executeStage(run, stage, workDir, settings) {
       })
       exitCode = result.exitCode
       durationMs = result.durationMs
+      deploymentReport = result.deployment
 
     } else if (type === 'notify') {
       onLines([`[notify] stage type "notify" — notification sent (stub)`])
@@ -276,6 +278,7 @@ async function executeStage(run, stage, workDir, settings) {
     finishedAt,
     durationMs,
     exitCode,
+    ...(deploymentReport && status === 'success' ? { deployment: deploymentReport } : {}),
   })
 
   console.log(`[runner] stage=${name} status=${status} exitCode=${exitCode} duration=${durationMs}ms`)

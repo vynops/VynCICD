@@ -1,0 +1,125 @@
+{{- $fullname := include "vyncicd.fullname" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "vyncicd.labels" . | nindent 4 }}
+    app.kubernetes.io/component: app
+spec:
+  # File-backed storage is single-writer: exactly one pod, and the old pod stops before the new one starts.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "vyncicd.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: app
+  template:
+    metadata:
+      labels:
+        {{- include "vyncicd.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: app
+      {{- with .Values.app.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "vyncicd.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: app
+          image: {{ include "vyncicd.appImage" . | quote }}
+          imagePullPolicy: {{ .Values.app.image.pullPolicy }}
+          securityContext:
+            {{- include "vyncicd.containerSecurityContext" (dict "root" . "readOnly" .Values.app.readOnlyRootFilesystem) | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.app.port }}
+              protocol: TCP
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: PORT
+              value: {{ .Values.app.port | quote }}
+            {{- with .Values.publicUrl }}
+            - name: VYNCICD_PUBLIC_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.persistence.artifacts.enabled }}
+            - name: VYNCICD_ARTIFACTS_DIR
+              value: /app/artifacts
+            {{- end }}
+            {{- include "vyncicd.secretEnv" (dict "root" . "name" "VYNCICD_SECRET" "key" .Values.secrets.keys.sessionSecret) | nindent 12 }}
+            {{- include "vyncicd.secretEnv" (dict "root" . "name" "RUNNER_SECRET" "key" .Values.secrets.keys.runnerSecret) | nindent 12 }}
+            {{- include "vyncicd.secretEnv" (dict "root" . "name" "VYNCICD_ENCRYPTION_KEY" "key" .Values.secrets.keys.encryptionKey) | nindent 12 }}
+            {{- if .Values.database.enabled }}
+            {{- include "vyncicd.databaseEnv" . | nindent 12 }}
+            {{- end }}
+            {{- with .Values.app.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            {{- toYaml .Values.app.livenessProbe | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            {{- toYaml .Values.app.readinessProbe | nindent 12 }}
+          resources:
+            {{- toYaml .Values.app.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+            {{- if .Values.persistence.artifacts.enabled }}
+            - name: artifacts
+              mountPath: /app/artifacts
+            {{- end }}
+            - name: tmp
+              mountPath: /tmp
+            - name: next-cache
+              mountPath: /app/.next/cache
+            {{- if .Values.kubeconfigs.existingSecret }}
+            - name: kubeconfigs
+              mountPath: {{ .Values.kubeconfigs.mountPath }}
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "vyncicd.dataClaim" . }}
+        {{- if .Values.persistence.artifacts.enabled }}
+        - name: artifacts
+          persistentVolumeClaim:
+            claimName: {{ include "vyncicd.artifactsClaim" . }}
+        {{- end }}
+        - name: tmp
+          emptyDir: {}
+        - name: next-cache
+          emptyDir: {}
+        {{- if .Values.kubeconfigs.existingSecret }}
+        - name: kubeconfigs
+          secret:
+            secretName: {{ .Values.kubeconfigs.existingSecret }}
+            defaultMode: 0440
+        {{- end }}
+      {{- with .Values.app.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.app.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.app.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
