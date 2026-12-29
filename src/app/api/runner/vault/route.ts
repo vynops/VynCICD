@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { runnerTokenValid } from '@/lib/server-secrets'
 import { loadEnvironments, loadRuns } from '@/lib/data-store'
 import { earlierStagesClear, gateSatisfied } from '@/lib/approvals'
+import { isDagStages } from '@/lib/stage-graph'
 import { secretsForRun } from '@/lib/vault-store'
 
 // GET /api/runner/vault?runId=...&stage=... — runner-only; decrypted variables for the stage it is executing.
@@ -18,7 +19,9 @@ export async function GET(req: NextRequest) {
   const stage = run.stages[stageIdx]
   if (!stage) return NextResponse.json({ error: 'Stage not found.' }, { status: 404 })
   const environments = loadEnvironments()
-  if (run.status !== 'running' || stage.status !== 'running' || !gateSatisfied(stage, run.trigger, environments)
+  // DAG runs can execute an independent branch while another branch waits for approval.
+  const runActive = run.status === 'running' || (run.status === 'awaiting_approval' && isDagStages(run.stages))
+  if (!runActive || stage.status !== 'running' || !gateSatisfied(stage, run.trigger, environments)
     || !earlierStagesClear(run, stageIdx, environments)) {
     return NextResponse.json({ error: 'Secrets are only released to a stage that is executing.' }, { status: 409 })
   }

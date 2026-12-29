@@ -114,7 +114,7 @@ helm rollback vyncicd <REVISION> -n vyncicd --wait
 - The runner image has no Docker daemon. Pipelines with Docker build stages need a runner on a host with Docker, or Kubernetes build pods. Deploy stages (kubectl, kustomize via `kubectl apply -k`, helm) work in the chart's runner.
 - Helm deploy stages that use repository charts (`repo/chart`) need `helm repo add` on the runner (e.g. via `runner.extraEnv` plus an init script). Local charts in the repo and `oci://` refs work as-is.
 - If the app logs filesystem write errors with `app.readOnlyRootFilesystem=true`, set it to `false`.
-- `VYNCICD_ARTIFACTS_DIR=/app/artifacts` is set when `persistence.artifacts.enabled`.
+- `VYNCICD_ARTIFACT_DIR=/app/artifacts` is set when `persistence.artifacts.enabled`.
 
 ## Validating the chart
 

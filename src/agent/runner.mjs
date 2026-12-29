@@ -20,6 +20,14 @@
  *   RUNNER_WORKSPACE      — temp build dir (default: /tmp/vyncicd-runner)
  *   MAX_STAGE_TIMEOUT_MS  — stage timeout (default: 300000 = 5 min)
  *   GITEA_URL / GITEA_TOKEN — clone source fallback; Settings > Repositories > Gitea takes precedence
+ *   RUNNER_ID             — stable runner id shown on the Runners page (default: hostname)
+ *   RUNNER_LABELS         — comma-separated labels; runs requiring other labels are never claimed
+ *   RUNNER_STAGE_CONCURRENCY — parallel stages per DAG run (default: 4)
+ *   RUNNER_ARTIFACT_MAX_MB — max compressed artifact size per stage (default: 200)
+ *   RUNNER_CACHE_DIR      — dependency cache dir (default: <RUNNER_WORKSPACE>/../runner-cache)
+ *   RUNNER_CACHE_MAX_MB   — cache size before LRU pruning (default: 2048)
+ *   RUNNER_K8S_ENABLED    — "true" to run `executor: kubernetes` stages as pods (adds the "kubernetes" label)
+ *   RUNNER_K8S_KUBECONFIG / RUNNER_K8S_NAMESPACE / RUNNER_K8S_GIT_IMAGE — see ops/k8s-runner/README.md
  */
 
 import { execFile, spawn } from 'node:child_process'
@@ -30,6 +38,9 @@ import os from 'node:os'
 import { executeSecurityScans } from './security-scan.mjs'
 import { giteaCloneSource } from './gitea-source.mjs'
 import { executeDeployStage } from './deploy-stage.mjs'
+import { executeK8sStage, garbageCollect, k8sConfig } from './k8s-executor.mjs'
+import { pruneCache, restoreCache, restoreStageArtifacts, saveCache, uploadJunitReports, uploadStageArtifacts } from './workspace-files.mjs'
+import { isDagRun, readyStages, runnerLabels, stagesToRestore } from './stage-scheduler.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -40,6 +51,15 @@ const KUBECONFIG        = process.env.KUBECONFIG           ?? '/home/labcicd/kub
 const REGISTRY_URL      = process.env.REGISTRY_URL         ?? 'localhost:5050'
 const WORKSPACE         = process.env.RUNNER_WORKSPACE     ?? '/tmp/vyncicd-runner'
 const MAX_STAGE_MS      = Number(process.env.MAX_STAGE_TIMEOUT_MS ?? '300000')
+const RUNNER_VERSION    = '2.0.0'
+const RUNNER_ID         = (process.env.RUNNER_ID || os.hostname()).replace(/[^A-Za-z0-9._-]/g, '-').replace(/^[^A-Za-z0-9]+/, '').slice(0, 100) || 'runner'
+const K8S_ENABLED       = process.env.RUNNER_K8S_ENABLED === 'true' || !!process.env.RUNNER_K8S_KUBECONFIG
+const LABELS            = runnerLabels(process.env.RUNNER_LABELS, K8S_ENABLED)
+const STAGE_CONCURRENCY = Math.max(1, Number(process.env.RUNNER_STAGE_CONCURRENCY ?? '4') || 4)
+const ARTIFACT_MAX_BYTES = Math.max(1, Number(process.env.RUNNER_ARTIFACT_MAX_MB ?? '200') || 200) * 1024 * 1024
+const CACHE_DIR         = process.env.RUNNER_CACHE_DIR || path.join(WORKSPACE, '..', 'runner-cache')
+const CACHE_MAX_BYTES   = Math.max(1, Number(process.env.RUNNER_CACHE_MAX_MB ?? '2048') || 2048) * 1024 * 1024
+const HEARTBEAT_MS      = 15000
 
 // Ensure workspace dir
 mkdirSync(WORKSPACE, { recursive: true })
@@ -73,6 +93,16 @@ async function patchRun(id, patch) {
   return apiFetch(`/api/runs/${id}`, { method: 'PATCH', body: JSON.stringify(patch) })
 }
 
+/** Raw fetch with the runner token, for binary artifact transfers. */
+function rawApi(apiPath, init = {}) {
+  return fetch(`${BASE_URL}${apiPath}`, { ...init, headers: { 'x-runner-token': RUNNER_SECRET, ...(init.headers ?? {}) } })
+}
+
+/** Per-processRun bookkeeping: stages executed here, artifact restores in progress, scratch dir. */
+function newSession(workDir = path.join(WORKSPACE, `session-${Date.now()}`)) {
+  return { executed: new Set(), restores: new Map(), tmpDir: `${workDir}.tmp` }
+}
+
 async function reportStage(runId, stageName, update) {
   return apiFetch(`/api/runs/${runId}/stage`, { method: 'POST', body: JSON.stringify({ stage: stageName, ...update }) })
 }
@@ -100,12 +130,30 @@ async function getRuntimeSettings() {
  * Build the CI environment variables for a given run.
  * These are injected into every shell stage command.
  */
-// Never hand runner/server credentials to stage commands (repository code runs there).
+// Never hand runner/server credentials to stage commands (repository code runs there). Cluster
+// credentials are only given to deploy stages (see ciEnv), not to arbitrary build/test commands.
 const CHILD_ENV_DENYLIST = new Set([
   'RUNNER_SECRET', 'VYNCICD_SECRET', 'VYNCICD_ENCRYPTION_KEY', 'VYNCICD_DATABASE_URL', 'GITEA_TOKEN',
+  'KUBECONFIG', 'RUNNER_K8S_KUBECONFIG',
 ])
 
-function ciEnv(run) {
+/** Plain CI variables (no inherited process env) — also what Kubernetes build pods receive. */
+function ciVars(run) {
+  const repoSlug = run.repoFullName.replace('/', '-')
+  const K8S_REGISTRY = process.env.K8S_REGISTRY_URL ?? 'cicd-registry:5000'
+  return {
+    CI: 'true',
+    COMMIT: run.commit,
+    BRANCH: run.branch,
+    REPO_FULL: run.repoFullName,
+    REPO_SLUG: repoSlug,
+    REGISTRY: REGISTRY_URL,
+    IMAGE: `${REGISTRY_URL}/${run.repoFullName}:${run.commit}`,
+    K8S_IMAGE: `${K8S_REGISTRY}/${run.repoFullName}:${run.commit}`,
+  }
+}
+
+function ciEnv(run, stage) {
   const repoSlug = run.repoFullName.replace('/', '-')
   const image = `${REGISTRY_URL}/${run.repoFullName}:${run.commit}`
   // For K8s manifest: use the registry's internal Docker-network name
@@ -123,7 +171,7 @@ function ciEnv(run) {
     REGISTRY: REGISTRY_URL,
     IMAGE: image,
     K8S_IMAGE: k8sImage,
-    KUBECONFIG,
+    ...(stage?.type === 'deploy' ? { KUBECONFIG } : {}),
   }
 }
 
@@ -179,7 +227,7 @@ function runCommand(cmd, args, opts, onLines, timeoutMs = MAX_STAGE_MS) {
   })
 }
 
-async function executeStage(run, stage, workDir, settings) {
+async function executeStage(run, stage, workDir, settings, session = newSession()) {
   const { name, type } = stage
   const runId = run.id
   const startedAt = new Date().toISOString()
@@ -217,15 +265,47 @@ async function executeStage(run, stage, workDir, settings) {
   let skipped = false
   let deploymentReport
   const timeoutMs = Math.max(1000, Number(stage.timeoutMinutes ?? settings.defaultTimeoutMinutes) * 60000)
+  let stageSecrets = {}
+  let cacheState = null
 
   try {
     // Secrets are released per stage, only after the server accepted this stage as running (gate passed).
     // A failed fetch fails the stage rather than running it without its secrets.
-    const stageSecrets = (await apiFetch(`/api/runner/vault?runId=${encodeURIComponent(runId)}&stage=${encodeURIComponent(name)}`)).variables ?? {}
-    const env = { ...ciEnv(run), ...stageSecrets }
+    stageSecrets = (await apiFetch(`/api/runner/vault?runId=${encodeURIComponent(runId)}&stage=${encodeURIComponent(name)}`)).variables ?? {}
+    const env = { ...ciEnv(run, stage), ...stageSecrets }
     mask = secretMasker(Object.values(stageSecrets))
+    const onK8s = stage.executor === 'kubernetes' && (type === 'run' || type === 'test' || type === 'build')
 
-    if (type === 'run' || type === 'test' || type === 'build') {
+    if (!onK8s) {
+      // Outputs of earlier stages that ran in another session (e.g. before an approval gate) or that this
+      // stage needs; restored once per session even when parallel stages share them.
+      for (const dep of stagesToRestore(run, name, session.executed)) {
+        if (!session.restores.has(dep)) {
+          session.restores.set(dep, restoreStageArtifacts(rawApi, { run, stageNames: [dep], workDir, tmpDir: session.tmpDir }))
+        }
+        onLines(await session.restores.get(dep))
+      }
+      if (stage.cache?.key && stage.cache.paths?.length) {
+        try {
+          cacheState = await restoreCache({ cacheDir: CACHE_DIR, run, stage, workDir, env })
+          onLines([cacheState.hit ? `[cache] restored ${cacheState.key}` : `[cache] miss for ${cacheState.key}`])
+        } catch (err) {
+          onLines([`[cache] restore failed: ${err.message}`])
+        }
+      }
+    }
+
+    if (onK8s) {
+      if (!K8S_ENABLED) throw new Error('stage requires the Kubernetes executor but RUNNER_K8S_ENABLED is not set on this runner')
+      const { url: gitUrl } = giteaCloneSource(settings, process.env, run.repoFullName)
+      const result = await executeK8sStage({
+        run, stage, runnerId: RUNNER_ID, gitUrl, timeoutMs, onLines,
+        variables: { ...ciVars(run), ...stageSecrets },
+      })
+      exitCode = result.exitCode
+      durationMs = result.durationMs
+
+    } else if (type === 'run' || type === 'test' || type === 'build') {
       const shellCmd = stage.run ?? `echo "no run command for ${name}"`
       const result = await runCommand('bash', ['-c', shellCmd], { cwd: workDir, env }, onLines, timeoutMs)
       exitCode = result.exitCode
@@ -267,6 +347,32 @@ async function executeStage(run, stage, workDir, settings) {
     exitCode = 1
   }
 
+  // Post-stage outputs are uploaded while the stage is still "running" on the server. Test reports are
+  // collected even from failing stages; artifacts and cache only from successful ones.
+  if (stage.executor !== 'kubernetes') {
+    if (stage.reports?.junit) {
+      try { onLines(await uploadJunitReports(rawApi, { run, stage, workDir })) } catch (err) { onLines([`[reports] upload failed: ${err.message}`]) }
+    }
+    if (exitCode === 0 && !skipped && stage.artifacts?.paths?.length) {
+      try {
+        const line = await uploadStageArtifacts(rawApi, { run, stage, workDir, tmpDir: session.tmpDir, maxBytes: ARTIFACT_MAX_BYTES })
+        if (line) onLines([line])
+      } catch (err) {
+        onLines([`[artifacts] upload failed: ${err.message}`])
+        exitCode = 1
+      }
+    }
+    if (exitCode === 0 && cacheState && !cacheState.hit) {
+      try {
+        onLines([await saveCache({ cacheDir: CACHE_DIR, run, stage, workDir, id: cacheState.id, key: cacheState.key, maxBytes: CACHE_MAX_BYTES })])
+        const removed = pruneCache(CACHE_DIR, CACHE_MAX_BYTES)
+        if (removed) onLines([`[cache] pruned ${removed} old entr${removed === 1 ? 'y' : 'ies'}`])
+      } catch (err) {
+        onLines([`[cache] save failed: ${err.message}`])
+      }
+    }
+  }
+  session.executed.add(name)
   clearInterval(flushTimer)
   await flush()
 
@@ -333,31 +439,27 @@ async function processRun(run, settings) {
   if (inFlight.has(run.id)) return
   inFlight.add(run.id)
 
-  console.log(`\n[runner] ▶ claiming run ${run.id} (${run.pipelineName}) branch=${run.branch} commit=${run.commit}`)
+  console.log(`\n[runner] ▶ claimed run ${run.id} (${run.pipelineName}) branch=${run.branch} commit=${run.commit}`)
+  let workDir = null
+  let session = newSession()
 
   try {
-    // Claim the run
-    await patchRun(run.id, { status: 'running' })
+    // The run was atomically claimed (status running, claimedBy this runner) by /api/runner/claim.
+    workDir = await prepareWorkdir(run, settings)
+    session = newSession(workDir)
 
-    const workDir = await prepareWorkdir(run, settings)
+    if (isDagRun(run)) {
+      await processDagRun(run, settings, workDir, session)
+      return
+    }
 
     for (const stage of run.stages) {
       if (stage.status === 'success' || stage.status === 'skipped') continue
 
-      const maxAttempts = Math.max(1, Number(stage.retryCount ?? settings.defaultRetryCount) + 1)
-      let result
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        result = await executeStage(run, stage, workDir, settings)
-        if (result.status !== 'failed' || attempt === maxAttempts) break
-        await reportStage(run.id, stage.name, { status: 'pending', retries: attempt })
-        console.log(`[runner] retrying stage=${stage.name} attempt=${attempt + 1}/${maxAttempts}`)
-      }
+      const result = await runStageWithRetries(run, stage, workDir, settings, session)
 
       // Gated stage: the server parked the run until someone approves or rejects it
-      if (result.status === 'awaiting_approval' || result.status === 'cancelled') {
-        rmSync(workDir, { recursive: true, force: true })
-        return
-      }
+      if (result.status === 'awaiting_approval' || result.status === 'cancelled') return
 
       // Stop pipeline on failure (unless allowFailure)
       if (result.status === 'failed') {
@@ -374,17 +476,12 @@ async function processRun(run, settings) {
           error: `Stage "${stage.name}" failed with exit code ${result.exitCode}`,
           finishedAt: new Date().toISOString(),
         })
-        // Cleanup
-        rmSync(workDir, { recursive: true, force: true })
         return
       }
     }
 
     await patchRun(run.id, { status: 'success', finishedAt: new Date().toISOString() })
     console.log(`[runner] ✓ run ${run.id} succeeded`)
-
-    // Cleanup workdir
-    rmSync(workDir, { recursive: true, force: true })
 
   } catch (err) {
     console.error(`[runner] ✗ run ${run.id} error: ${err.message}`)
@@ -394,19 +491,146 @@ async function processRun(run, settings) {
       finishedAt: new Date().toISOString(),
     }).catch(() => {})
   } finally {
+    if (workDir) rmSync(workDir, { recursive: true, force: true })
+    rmSync(session.tmpDir, { recursive: true, force: true })
     inFlight.delete(run.id)
+  }
+}
+
+async function runStageWithRetries(run, stage, workDir, settings, session) {
+  const maxAttempts = Math.max(1, Number(stage.retryCount ?? settings.defaultRetryCount) + 1)
+  let result
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    result = await executeStage(run, stage, workDir, settings, session)
+    if (result.status !== 'failed' || attempt === maxAttempts) break
+    await reportStage(run.id, stage.name, { status: 'pending', retries: attempt })
+    console.log(`[runner] retrying stage=${stage.name} attempt=${attempt + 1}/${maxAttempts}`)
+  }
+  return result
+}
+
+/**
+ * DAG runs: start every stage whose dependencies finished (success/skipped), up to RUNNER_STAGE_CONCURRENCY
+ * at once, in one shared workspace. A failure stops new stages from starting; in-flight ones finish and the
+ * rest are reported skipped. Stages parked on an approval gate block only their dependants; once nothing
+ * else can run the runner re-checks the gate and either continues or releases the run to be re-claimed.
+ */
+async function processDagRun(run, settings, workDir, session) {
+  const byName = new Map(run.stages.map(s => [s.name, s]))
+  const state = new Map(run.stages.map(s => [s.name, s.status === 'success' || s.status === 'skipped' ? s.status : 'pending']))
+  const parked = new Set()
+  const running = new Map()
+  let failure = null
+  let cancelled = false
+
+  for (;;) {
+    if (!failure && !cancelled) {
+      for (const name of readyStages(run, state, parked)) {
+        if (running.size >= STAGE_CONCURRENCY) break
+        state.set(name, 'running')
+        running.set(name, runStageWithRetries(run, byName.get(name), workDir, settings, session).then(
+          result => ({ name, result }),
+          err => ({ name, result: err.status === 409 && err.code === 'run_not_active' ? { status: 'cancelled' } : { status: 'failed', exitCode: 1, error: err.message } }),
+        ))
+      }
+    }
+
+    if (running.size) {
+      const { name, result } = await Promise.race(running.values())
+      running.delete(name)
+      if (result.status === 'awaiting_approval') {
+        state.set(name, 'pending')
+        parked.add(name)
+      } else if (result.status === 'cancelled') {
+        state.set(name, 'cancelled')
+        cancelled = true
+      } else {
+        state.set(name, result.status)
+        if (result.status === 'failed' && !failure) failure = { name, ...result }
+      }
+      continue
+    }
+
+    if (cancelled) return
+    if (failure) {
+      for (const [name, status] of state) {
+        if (status !== 'pending') continue
+        await reportStage(run.id, name, { status: 'skipped', finishedAt: new Date().toISOString() })
+          .catch(err => console.error(`[runner] could not skip ${name}: ${err.message}`))
+      }
+      await patchRun(run.id, {
+        status: 'failed',
+        error: failure.error ?? `Stage "${failure.name}" failed with exit code ${failure.exitCode}`,
+        finishedAt: new Date().toISOString(),
+      }).catch(err => console.error(`[runner] could not mark run ${run.id} failed: ${err.message}`))
+      return
+    }
+    if (parked.size) {
+      // Gates decided while other branches were running can be continued without giving up the claim.
+      const fresh = await apiFetch(`/api/runs/${encodeURIComponent(run.id)}`).catch(() => null)
+      const stillOurs = fresh && fresh.status === 'running' && fresh.claimedBy === run.claimedBy && fresh.claimedAt === run.claimedAt
+      const approved = stillOurs
+        ? [...parked].filter(name => fresh.stages.find(s => s.name === name)?.approval?.status === 'approved')
+        : []
+      if (!approved.length) {
+        console.log(`[runner] run ${run.id} waiting for approval of ${[...parked].join(', ')}; releasing`)
+        return
+      }
+      for (const name of approved) {
+        parked.delete(name)
+        Object.assign(byName.get(name), { approval: fresh.stages.find(s => s.name === name).approval })
+      }
+      continue
+    }
+    if ([...state.values()].some(s => s === 'pending')) {
+      // Unreachable stages (should not happen for validated graphs) — fail loudly rather than hang.
+      await patchRun(run.id, { status: 'failed', error: 'Some stages could never become ready.', finishedAt: new Date().toISOString() }).catch(() => {})
+      return
+    }
+    try {
+      await patchRun(run.id, { status: 'success', finishedAt: new Date().toISOString() })
+      console.log(`[runner] ✓ run ${run.id} succeeded`)
+    } catch (err) {
+      if (err.status !== 409) throw err
+      console.log(`[runner] run ${run.id} not completed by runner: ${err.message}`)
+    }
+    return
   }
 }
 
 // ── Main poll loop ────────────────────────────────────────────────────────────
 
+let claimUnsupported = false
+
+async function claimRuns(max) {
+  if (!claimUnsupported) {
+    try {
+      const { runs } = await apiFetch('/api/runner/claim', {
+        method: 'POST',
+        body: JSON.stringify({ runnerId: RUNNER_ID, labels: LABELS, max, hostname: os.hostname(), version: RUNNER_VERSION, capacity: max + inFlight.size, running: inFlight.size }),
+      })
+      return runs ?? []
+    } catch (err) {
+      if (err.status !== 404) throw err
+      claimUnsupported = true
+      console.warn('[runner] server has no /api/runner/claim; falling back to legacy polling')
+    }
+  }
+  // Legacy servers: pick pending runs and claim them by patching to running.
+  const runs = (await apiFetch(`/api/runs?status=pending&executionMode=native&limit=5`))
+    .filter(run => (run.executionMode ?? 'native') === 'native')
+    .slice(0, max)
+  for (const run of runs) await patchRun(run.id, { status: 'running' })
+  return runs
+}
+
 async function poll() {
   try {
-    const runs = (await apiFetch(`/api/runs?status=pending&executionMode=native&limit=5`))
-      .filter(run => (run.executionMode ?? 'native') === 'native')
     const settings = await getRuntimeSettings()
     const capacity = Math.max(0, Number(settings.buildConcurrency) - inFlight.size)
-    for (const run of runs.slice(0, capacity)) {
+    if (!capacity) return
+    const runs = await claimRuns(capacity)
+    for (const run of runs) {
       // Fire and forget — each run processed concurrently
       processRun(run, settings).catch(err => console.error(`[runner] unhandled: ${err.message}`))
     }
@@ -415,13 +639,49 @@ async function poll() {
   }
 }
 
+async function heartbeat() {
+  try {
+    const settings = cachedSettings ?? {}
+    await apiFetch('/api/runner/heartbeat', {
+      method: 'POST',
+      body: JSON.stringify({
+        runnerId: RUNNER_ID, labels: LABELS, hostname: os.hostname(), version: RUNNER_VERSION,
+        capacity: Number(settings.buildConcurrency) || 0, running: inFlight.size,
+      }),
+    })
+  } catch (err) {
+    if (err.status !== 404) console.error(`[runner] heartbeat error: ${err.message}`)
+  }
+}
+
 console.log(`[runner] VynCICD Runner Agent starting`)
+console.log(`[runner]   RUNNER_ID:     ${RUNNER_ID}`)
+console.log(`[runner]   LABELS:        ${LABELS.join(', ') || '(none)'}`)
 console.log(`[runner]   BASE_URL:      ${BASE_URL}`)
 console.log(`[runner]   POLL_INTERVAL: ${POLL_INTERVAL_MS}ms`)
-console.log(`[runner]   KUBECONFIG:    ${KUBECONFIG}`)
+console.log(`[runner]   KUBECONFIG:    ${KUBECONFIG} (deploy stages only)`)
 console.log(`[runner]   WORKSPACE:     ${WORKSPACE}`)
+console.log(`[runner]   CACHE_DIR:     ${CACHE_DIR}`)
 console.log(`[runner]   REGISTRY_URL:  ${REGISTRY_URL}`)
+if (K8S_ENABLED) console.log(`[runner]   K8S NAMESPACE: ${k8sConfig().namespace}`)
 
-// Initial poll immediately, then on interval
-poll()
-setInterval(poll, POLL_INTERVAL_MS)
+async function start() {
+  if (K8S_ENABLED) {
+    // Pods/secrets labelled with this runner id can only be leftovers from a previous crash.
+    const gc = await garbageCollect(k8sConfig(), RUNNER_ID)
+    if (gc.code !== 0) console.warn(`[runner] k8s garbage collection failed: ${gc.stderr.trim()}`)
+    else if (gc.stdout.trim()) console.log(`[runner] k8s garbage collection: ${gc.stdout.trim().replace(/\n/g, '; ')}`)
+    for (const signal of ['SIGTERM', 'SIGINT']) {
+      process.once(signal, () => {
+        console.log(`[runner] ${signal}: cleaning up build pods`)
+        garbageCollect(k8sConfig(), RUNNER_ID).finally(() => process.exit(0))
+      })
+    }
+  }
+  await heartbeat()
+  poll()
+  setInterval(poll, POLL_INTERVAL_MS)
+  setInterval(heartbeat, HEARTBEAT_MS)
+}
+
+start()

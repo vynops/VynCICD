@@ -69,6 +69,24 @@ export interface PipelineStage extends DeployStageFields {
   clusterName?: string    // legacy per-stage override; ignored — deploy targets resolve through the environment
   condition?: string
   parallel?: boolean
+  artifacts?: StageArtifactSpec
+  cache?: StageCacheSpec
+  reports?: StageReportSpec
+  runsOn?: string[]       // runner labels this stage needs; folded into the run's runsOn
+  executor?: StageExecutor
+}
+
+export type StageExecutor = 'shell' | 'kubernetes'
+export interface StageArtifactSpec { paths: string[]; expireDays?: number }
+export interface StageCacheSpec { key: string; paths: string[] }
+export interface StageReportSpec { junit?: string }
+
+export interface TestReportSummary {
+  tests: number
+  passed: number
+  failed: number
+  skipped: number
+  failures: { suite?: string; name: string; message?: string }[]
 }
 
 export interface Pipeline {
@@ -93,6 +111,10 @@ export interface Pipeline {
   jenkinsParameters?: Record<string, string>
   argoCdApplication?: string
   argoCdProject?: string
+  definitionSource?: 'ui' | 'repo'   // native only: 'repo' reads stages from definitionPath at run creation
+  definitionPath?: string            // default .vyncicd.yml
+  runsOn?: string[]                  // runner labels required for every run of this pipeline
+  executor?: StageExecutor           // default executor for stages that do not set one
   _demo?: boolean
 }
 
@@ -126,6 +148,14 @@ export interface StageRun extends DeployStageFields {
   logs: string[]
   retries: number
   approval?: StageApproval
+  timeoutMinutes?: number
+  retryCount?: number
+  dependsOn?: string[]    // present only on DAG runs; linear runs keep the implicit chain
+  artifacts?: StageArtifactSpec
+  cache?: StageCacheSpec
+  reports?: StageReportSpec
+  executor?: StageExecutor
+  testReport?: TestReportSummary
 }
 
 export interface PipelineRun {
@@ -160,6 +190,11 @@ export interface PipelineRun {
   argoCdUrl?: string
   aiTriage?: string
   promotion?: RunPromotion  // deploy-only run that redeploys a recorded image (promotion or rollback)
+  definitionSource?: 'ui' | 'repo'
+  definitionPath?: string
+  runsOn?: string[]         // labels a runner must advertise to claim this run
+  claimedBy?: string        // runner id that last claimed the run
+  claimedAt?: string
   _demo?: boolean
 }
 
@@ -345,6 +380,36 @@ export function updateDeployment(id: string, patch: Partial<Deployment>): Deploy
 
 export function loadScans(): SecurityScan[] { return load('scans.json', []) }
 export function saveScans(s: SecurityScan[]) { save('scans.json', s) }
+
+// ─── Runners & artifacts (pipeline engine) ───────────────────────────────────
+export interface RunnerInfo {
+  id: string
+  hostname: string
+  labels: string[]
+  version?: string
+  capacity: number
+  running: number
+  lastSeen: string
+  registeredAt: string
+}
+export function loadRunnerRecords(): RunnerInfo[] { return load('runners.json', []) }
+export function saveRunnerRecords(r: RunnerInfo[]) { save('runners.json', r) }
+
+export interface ArtifactRecord {
+  id: string
+  runId: string
+  stage: string
+  name: string
+  kind: 'artifact' | 'junit'
+  size: number
+  sha256: string
+  createdAt: string
+  expiresAt: string
+  /** Path relative to the artifact directory: `<runId>/<id>.bin`. */
+  file: string
+}
+export function loadArtifactRecords(): ArtifactRecord[] { return load('artifacts.json', []) }
+export function saveArtifactRecords(a: ArtifactRecord[]) { save('artifacts.json', a) }
 
 // ─── Demo purge ───────────────────────────────────────────────────────────────
 // Called automatically when the first real (non-demo) repo is connected.

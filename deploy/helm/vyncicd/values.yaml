@@ -124,7 +124,7 @@ persistence:
     size: 5Gi
     storageClass: ""
     accessMode: ReadWriteOnce
-  # Pipeline artifacts (/app/artifacts, exported as VYNCICD_ARTIFACTS_DIR).
+  # Pipeline artifacts (/app/artifacts, exported as VYNCICD_ARTIFACT_DIR).
   artifacts:
     enabled: true
     existingClaim: ""

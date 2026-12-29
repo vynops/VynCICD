@@ -4,6 +4,8 @@ import { loadPipelines, savePipelines, loadRepos, type Pipeline } from '@/lib/da
 import { recordAuditBestEffort } from '@/lib/audit-store'
 import { deployEnvironments, deployStageProblems, normalizeStages } from '@/lib/clusters'
 import { validateCron, withScheduleTrigger } from '@/lib/cron'
+import { DEFAULT_DEFINITION_PATH, pipelineEngineFields, stageEngineProblems, type PipelineEngineInput } from '@/lib/pipeline-spec'
+import { stageGraphProblems } from '@/lib/stage-graph'
 import crypto from 'crypto'
 
 export async function GET(req: NextRequest) {
@@ -40,7 +42,7 @@ export async function POST(req: NextRequest) {
     recordAuditBestEffort(auth.id, 'pipeline.create', 'failed', 'reason=required_fields_missing', req)
     return NextResponse.json({ error: 'name, repoId, and branch are required' }, { status: 400 })
   }
-  if (executionMode === 'native' && !stages?.length) {
+  if (executionMode === 'native' && !stages?.length && (body as PipelineEngineInput).definitionSource !== 'repo') {
     recordAuditBestEffort(auth.id, 'pipeline.create', 'failed', 'reason=native_stage_required', req)
     return NextResponse.json({ error: 'native pipelines require at least one stage' }, { status: 400 })
   }
@@ -67,8 +69,16 @@ export async function POST(req: NextRequest) {
   }
 
   const isNative = executionMode !== 'jenkinsfile' && executionMode !== 'argocd'
+  const engine = pipelineEngineFields(body as PipelineEngineInput)
+  if (!engine.ok) {
+    recordAuditBestEffort(auth.id, 'pipeline.create', 'failed', 'reason=invalid_engine_fields', req)
+    return NextResponse.json({ error: engine.error }, { status: 400 })
+  }
+  const fromRepo = isNative && engine.fields.definitionSource === 'repo'
   const cleanStages = isNative ? normalizeStages(stages) : []
-  const problems = isNative ? deployStageProblems(cleanStages) : []
+  const problems = isNative
+    ? [...stageGraphProblems(cleanStages), ...stageEngineProblems(cleanStages, engine.fields.executor), ...deployStageProblems(cleanStages)]
+    : []
   if (problems.length) {
     recordAuditBestEffort(auth.id, 'pipeline.create', 'denied', 'reason=invalid_deploy_target', req)
     return NextResponse.json({ error: problems.join(' '), problems }, { status: 400 })
@@ -91,6 +101,9 @@ export async function POST(req: NextRequest) {
     updatedAt: now,
     ...(executionMode === 'jenkinsfile' ? { jenkinsJob, jenkinsfilePath: jenkinsfilePath || 'Jenkinsfile', jenkinsParameters: jenkinsParameters ?? {} } : {}),
     ...(executionMode === 'argocd' ? { argoCdApplication, argoCdProject: argoCdProject || '' } : {}),
+    ...(fromRepo ? { definitionSource: 'repo' as const, definitionPath: engine.fields.definitionPath ?? DEFAULT_DEFINITION_PATH } : {}),
+    ...(isNative && engine.fields.runsOn?.length ? { runsOn: engine.fields.runsOn } : {}),
+    ...(isNative && engine.fields.executor ? { executor: engine.fields.executor } : {}),
   }
 
   const pipelines = loadPipelines()

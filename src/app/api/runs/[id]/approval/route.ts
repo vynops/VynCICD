@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireRole } from '@/lib/auth'
-import { loadEnvironments, loadPipelines, loadRuns, savePipelines, updateRun } from '@/lib/data-store'
-import { canApprove, stageAwaitingApproval } from '@/lib/approvals'
+import { loadEnvironments, loadPipelines, loadRuns, savePipelines, updateRun, type PipelineRunStatus } from '@/lib/data-store'
+import { canApprove, deriveRunStatus, stageAwaitingApproval } from '@/lib/approvals'
+import { isDagStages } from '@/lib/stage-graph'
 import { recordAuditBestEffort } from '@/lib/audit-store'
 
 // POST /api/runs/[id]/approval — approve or reject the stage a run is waiting on
@@ -41,19 +42,26 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   }
   const decisionLog = `[approval] ${decision === 'approve' ? 'Approved' : 'Rejected'} by ${auth.email}${comment ? `: ${comment}` : ''}`
   const gateIdx = run.stages.indexOf(stage)
+  const dag = isDagStages(run.stages)
   const stages = run.stages.map((s, i) => {
     if (i === gateIdx) {
       return decision === 'approve'
         ? { ...s, approval, logs: [...s.logs, decisionLog] }
         : { ...s, approval, status: 'cancelled' as const, finishedAt: now, logs: [...s.logs, decisionLog] }
     }
-    if (decision === 'reject' && i > gateIdx && (s.status === 'pending' || s.status === 'running')) {
+    if (decision === 'reject' && (dag ? i !== gateIdx : i > gateIdx) && (s.status === 'pending' || s.status === 'running')) {
       return { ...s, status: 'skipped' as const, finishedAt: now }
     }
     return s
   })
 
-  const status = decision === 'approve' ? 'pending' as const : 'cancelled' as const
+  // DAG runs may still have other branches running (the runner then picks the approved stage up itself),
+  // or further gates waiting; linear runs go back to the queue.
+  let status: PipelineRunStatus = decision === 'approve' ? 'pending' : 'cancelled'
+  if (dag && decision === 'approve') {
+    const derived = deriveRunStatus({ ...run, stages })
+    status = derived === 'awaiting_approval' ? derived : stages.some(s => s.status === 'running') ? 'running' : 'pending'
+  }
   const updated = updateRun(id, {
     stages,
     status,

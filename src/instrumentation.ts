@@ -9,6 +9,8 @@ export async function register() {
     startIncidentWorker()
     const { startScheduler } = await import('./lib/scheduler')
     startScheduler()
+    const { startArtifactPruner } = await import('./lib/artifact-store')
+    startArtifactPruner()
     const { onRunStatusChange } = await import('./lib/data-store')
     const { getSettings } = await import('./lib/settings-store')
     const { publishCommitStatus } = await import('./lib/commit-status')

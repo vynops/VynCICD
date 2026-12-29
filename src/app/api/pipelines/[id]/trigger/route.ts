@@ -3,7 +3,8 @@ import { requireRole } from '@/lib/auth'
 import { loadPipelines, savePipelines, loadRepos, loadEnvironments } from '@/lib/data-store'
 import { deployStageProblems } from '@/lib/clusters'
 import { getSettings } from '@/lib/settings-store'
-import { startPipelineRun } from '@/lib/pipeline-dispatch'
+import { resolveRunDefinition, startPipelineRun } from '@/lib/pipeline-dispatch'
+import type { ResolvedDefinition } from '@/lib/pipeline-source'
 import { recordAuditBestEffort } from '@/lib/audit-store'
 
 export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -30,14 +31,27 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     recordAuditBestEffort(auth.id, 'pipeline.run.trigger', 'failed', `pipeline=${id};reason=argocd_application_missing`, req)
     return NextResponse.json({ error: 'Configure an Argo CD application before triggering this pipeline.' }, { status: 400 })
   }
+  const repos = loadRepos()
+  const repo = repos.find(r => r.id === pipeline.repoId)
+  const settings = getSettings()
+  const branch = pipeline.branch === '**' ? 'main' : pipeline.branch
+  const repoFullName = repo?.fullName ?? pipeline.repoFullName
+  let definition: ResolvedDefinition | undefined
   if ((pipeline.executionMode ?? 'native') === 'native') {
     const envs = loadEnvironments()
-    const problems = deployStageProblems(pipeline.stages, envs)
+    // Repository-defined pipelines are resolved first so the deploy and protected-environment checks
+    // below apply to the stages that will actually run.
+    let stages = pipeline.stages
+    if (pipeline.definitionSource === 'repo') {
+      definition = await resolveRunDefinition(pipeline, { repoFullName, branch }, settings)
+      stages = definition.ok ? definition.stages : []
+    }
+    const problems = deployStageProblems(stages, envs)
     if (problems.length) {
       recordAuditBestEffort(auth.id, 'pipeline.run.trigger', 'denied', `pipeline=${id};reason=invalid_deploy_target`, req)
       return NextResponse.json({ error: problems.join(' '), problems }, { status: 400 })
     }
-    const protectedEnvs = pipeline.stages
+    const protectedEnvs = stages
       .filter(s => s.type === 'deploy')
       .map(s => envs.find(e => e.name === s.environment))
       .filter(e => e?.protected)
@@ -47,14 +61,11 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       return NextResponse.json({ error: `Only admins can run pipelines that deploy to protected environment(s): ${Array.from(new Set(protectedEnvs)).join(', ')}.` }, { status: 403 })
     }
   }
-  const repos = loadRepos()
-  const repo = repos.find(r => r.id === pipeline.repoId)
-  const settings = getSettings()
   const now = new Date().toISOString()
 
   const run = await startPipelineRun(pipeline, {
-    repoFullName: repo?.fullName ?? pipeline.repoFullName,
-    branch: pipeline.branch === '**' ? 'main' : pipeline.branch,
+    repoFullName,
+    branch,
     commit: 'manual',
     commitMessage: 'Manual run triggered',
     author: auth.name,
@@ -62,7 +73,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     trigger: 'manual',
     cloneUrl: repo?.cloneUrl,
     provider: repo?.provider,
-  }, settings)
+  }, settings, definition ? { definition } : {})
   pipelines[idx] = { ...pipeline, lastRunId: run.id, lastRunStatus: run.status, lastRunAt: now, updatedAt: now }
   savePipelines(pipelines)
   recordAuditBestEffort(auth.id, 'pipeline.run.trigger', run.status === 'failed' ? 'failed' : 'succeeded',

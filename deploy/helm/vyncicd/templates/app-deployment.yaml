@@ -52,7 +52,7 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             {{- if .Values.persistence.artifacts.enabled }}
-            - name: VYNCICD_ARTIFACTS_DIR
+            - name: VYNCICD_ARTIFACT_DIR
               value: /app/artifacts
             {{- end }}
             {{- include "vyncicd.secretEnv" (dict "root" . "name" "VYNCICD_SECRET" "key" .Values.secrets.keys.sessionSecret) | nindent 12 }}
