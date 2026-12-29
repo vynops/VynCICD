@@ -4,7 +4,13 @@ import { loadEnvironments, saveEnvironments, loadClusters } from '@/lib/data-sto
 import type { Environment } from '@/lib/data-store'
 import { resolveDeployTarget, validateEnvironment } from '@/lib/clusters'
 import { recordAuditBestEffort } from '@/lib/audit-store'
+import { parseEnvironmentTeams } from '@/lib/access'
+import { loadTeams } from '@/lib/team-store'
 import crypto from 'crypto'
+
+function dropUndefined<T extends object>(value: T): Partial<T> {
+  return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as Partial<T>
+}
 
 export async function GET(req: NextRequest) {
   const auth = await requireRole(req, 'viewer')
@@ -30,7 +36,9 @@ export async function POST(req: NextRequest) {
     recordAuditBestEffort(auth.id, 'environment.create', 'denied', `reason=${result.status}`, req)
     return NextResponse.json({ error: result.error }, { status: result.status })
   }
-  const env: Environment = { ...result.value, id: crypto.randomUUID(), variables: {}, createdAt: new Date().toISOString() }
+  const teams = parseEnvironmentTeams(body, () => new Set(loadTeams().map(t => t.id)))
+  if ('error' in teams) return NextResponse.json({ error: teams.error }, { status: 400 })
+  const env: Environment = { ...result.value, ...dropUndefined(teams.value), id: crypto.randomUUID(), variables: {}, createdAt: new Date().toISOString() }
   envs.push(env)
   saveEnvironments(envs)
   recordAuditBestEffort(auth.id, 'environment.create', 'succeeded', `environment=${env.name};cluster=${env.clusterName}`, req)

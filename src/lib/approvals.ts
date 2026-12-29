@@ -1,4 +1,5 @@
 import type { Environment, PipelineRun, StageApproval, StageRun } from '@/lib/data-store'
+import { teamEmails, type TeamRef } from '@/lib/access'
 
 interface Approver { email: string; role: 'admin' | 'editor' | 'viewer' }
 
@@ -18,15 +19,17 @@ export function approvalReason(stage: StageRun, trigger: PipelineRun['trigger'],
   return null
 }
 
-/** Explicit approvers listed on the environment, or empty when admins decide. */
-export function stageApprovers(stage: StageRun, envs: Environment[]): string[] {
+/** Approvers for the stage's environment: listed emails plus members of approver teams; empty when admins decide. */
+export function stageApprovers(stage: StageRun, envs: Environment[], teams: TeamRef[] = []): string[] {
   if (stage.type !== 'deploy' || !stage.environment) return []
   const env = envs.find(e => e.name === stage.environment)
-  return env?.requiresApproval ? (env.approvers ?? []).map(a => a.trim().toLowerCase()).filter(Boolean) : []
+  if (!env?.requiresApproval) return []
+  const listed = [...(env.approvers ?? []), ...teamEmails(env.approverTeams, teams)]
+  return Array.from(new Set(listed.map(a => a.trim().toLowerCase()).filter(Boolean)))
 }
 
-export function canApprove(user: Approver, stage: StageRun, envs: Environment[]): boolean {
-  const approvers = stageApprovers(stage, envs)
+export function canApprove(user: Approver, stage: StageRun, envs: Environment[], teams: TeamRef[] = []): boolean {
+  const approvers = stageApprovers(stage, envs, teams)
   if (approvers.length) return approvers.includes(user.email.trim().toLowerCase())
   return user.role === 'admin'
 }

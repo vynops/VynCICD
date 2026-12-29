@@ -6,6 +6,7 @@ import { Users, Plus, Trash2, X, Loader2, Shield, Eye, EyeOff, Power } from 'luc
 import { cn } from '@/lib/utils'
 import type { User } from '@/lib/user-store'
 import { fetchJson, fetchList } from '@/lib/fetch-json'
+import TeamsPanel from '@/components/team/TeamsPanel'
 
 
 const ROLE_BADGE: Record<string, string> = {
@@ -222,6 +223,8 @@ export default function TeamPage() {
           </tbody>
         </table>
       </div>
+
+      <TeamsPanel users={users} isAdmin={isAdmin} />
 
       {/* Role reference */}
       <div className="bg-[#0d1117] border border-slate-800/60 rounded-xl p-4">

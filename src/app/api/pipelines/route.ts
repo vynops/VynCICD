@@ -4,6 +4,8 @@ import { loadPipelines, savePipelines, loadRepos, type Pipeline } from '@/lib/da
 import { recordAuditBestEffort } from '@/lib/audit-store'
 import { deployEnvironments, deployStageProblems, normalizeStages } from '@/lib/clusters'
 import { validateCron, withScheduleTrigger } from '@/lib/cron'
+import { loadTeams } from '@/lib/team-store'
+import { applyPipelineExtras, parsePipelineExtras } from '@/lib/pipeline-extras'
 import crypto from 'crypto'
 
 export async function GET(req: NextRequest) {
@@ -58,6 +60,11 @@ export async function POST(req: NextRequest) {
     recordAuditBestEffort(auth.id, 'pipeline.create', 'failed', 'reason=repository_not_found', req)
     return NextResponse.json({ error: 'repo not found' }, { status: 404 })
   }
+  const extras = parsePipelineExtras(body as Record<string, unknown>, () => new Set(loadTeams().map(t => t.id)))
+  if ('error' in extras) {
+    recordAuditBestEffort(auth.id, 'pipeline.create', 'failed', 'reason=invalid_extras', req)
+    return NextResponse.json({ error: extras.error }, { status: 400 })
+  }
 
   const schedule = typeof body.schedule === 'string' ? body.schedule.trim() : ''
   const scheduleError = schedule ? validateCron(schedule) : null
@@ -75,14 +82,15 @@ export async function POST(req: NextRequest) {
   }
 
   const now = new Date().toISOString()
-  const pipeline: Pipeline = {
+  const { triggerOn: validatedTriggers, ...otherExtras } = extras.value
+  const pipeline: Pipeline = applyPipelineExtras({
     id: `p-${crypto.randomUUID().slice(0, 8)}`,
     name,
     repoId,
     repoFullName: repo.fullName,
     executionMode: executionMode === 'jenkinsfile' || executionMode === 'argocd' ? executionMode : 'native',
     branch,
-    triggerOn: withScheduleTrigger(triggerOn ?? ['push'], !!schedule),
+    triggerOn: withScheduleTrigger(validatedTriggers ?? triggerOn ?? ['push'], !!schedule),
     ...(schedule ? { schedule } : {}),
     stages: cleanStages,
     environments: isNative ? deployEnvironments(cleanStages) : environments ?? [],
@@ -91,7 +99,7 @@ export async function POST(req: NextRequest) {
     updatedAt: now,
     ...(executionMode === 'jenkinsfile' ? { jenkinsJob, jenkinsfilePath: jenkinsfilePath || 'Jenkinsfile', jenkinsParameters: jenkinsParameters ?? {} } : {}),
     ...(executionMode === 'argocd' ? { argoCdApplication, argoCdProject: argoCdProject || '' } : {}),
-  }
+  } as Pipeline, otherExtras)
 
   const pipelines = loadPipelines()
   pipelines.push(pipeline)

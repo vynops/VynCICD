@@ -3,6 +3,7 @@ import { requireRole } from '@/lib/auth'
 import { getSettings, saveSettings } from '@/lib/settings-store'
 import { CONFIGURED_MASK, SECRET_SETTING_FIELDS, maskSettings } from '@/lib/settings-fields'
 import { recordAudit, recordAuditBestEffort } from '@/lib/audit-store'
+import { oidcSettingsProblem } from '@/lib/oidc'
 
 const NUMBER_LIMITS: Record<string, [number, number]> = {
   defaultRetryCount: [0, 5], defaultTimeoutMinutes: [1, 360], buildConcurrency: [1, 20],
@@ -47,6 +48,10 @@ export async function POST(req: NextRequest) {
   }
   for (const key of SECRET_SETTING_FIELDS) {
     if (body[key] === CONFIGURED_MASK) delete body[key]
+  }
+  const ssoProblem = oidcSettingsProblem({ ...current, ...body } as typeof current)
+  if (ssoProblem && Object.keys(body).some(key => key.startsWith('oidc') || key === 'publicUrl')) {
+    return NextResponse.json({ error: ssoProblem }, { status: 400 })
   }
   try {
     recordAudit(auth.id, 'settings.save', 'requested', '', req)

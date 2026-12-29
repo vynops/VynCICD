@@ -6,7 +6,7 @@ export const SECRET_SETTING_FIELDS = [
   'gitlabToken', 'gitlabWebhookSecret', 'bitbucketAppPassword', 'bitbucketWebhookSecret',
   'giteaToken', 'giteaWebhookSecret', 'k8sToken', 'registryPassword',
   'slackWebhookUrl', 'teamsWebhookUrl', 'customWebhookUrl', 'smtpPassword',
-  'aiApiKey', 'groqApiKey', 'jenkinsApiToken', 'argoCdToken',
+  'aiApiKey', 'groqApiKey', 'jenkinsApiToken', 'argoCdToken', 'oidcClientSecret',
 ] as const satisfies readonly (keyof AppSettings)[]
 
 export function maskSettings(settings: AppSettings): AppSettings {

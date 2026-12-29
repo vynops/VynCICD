@@ -79,6 +79,20 @@ export interface AppSettings {
   // Git commit status reporting
   commitStatusEnabled: boolean
   publicUrl: string
+  // Single sign-on (OpenID Connect)
+  oidcEnabled: boolean
+  oidcDisplayName: string
+  oidcIssuerUrl: string
+  oidcClientId: string
+  oidcClientSecret: string
+  oidcScopes: string
+  oidcGroupsClaim: string
+  oidcAllowedDomains: string        // comma-separated email domains; empty = any
+  oidcAutoProvision: boolean
+  oidcDefaultRole: string           // viewer | editor | admin
+  oidcRoleMapping: string           // one "group=role" per line
+  oidcLinkByEmail: boolean          // allow SSO to sign in to an existing local account with the same email
+  oidcAllowPasswordLogin: boolean   // admins can always use their password (break-glass)
 }
 
 const DEFAULTS: AppSettings = {
@@ -145,6 +159,19 @@ const DEFAULTS: AppSettings = {
   productionBranch: 'main',
   commitStatusEnabled: true,
   publicUrl: process.env.VYNCICD_PUBLIC_URL ?? '',
+  oidcEnabled: false,
+  oidcDisplayName: 'SSO',
+  oidcIssuerUrl: '',
+  oidcClientId: '',
+  oidcClientSecret: '',
+  oidcScopes: 'openid profile email',
+  oidcGroupsClaim: 'groups',
+  oidcAllowedDomains: '',
+  oidcAutoProvision: true,
+  oidcDefaultRole: 'viewer',
+  oidcRoleMapping: '',
+  oidcLinkByEmail: false,
+  oidcAllowPasswordLogin: true,
 }
 
 const DATA_DIR = path.join(process.cwd(), 'data')

@@ -1,0 +1,20 @@
+// Client-safe sign-in error messages for /login?error=<code>.
+export const OIDC_ERROR_MESSAGES: Record<string, string> = {
+  sso_disabled: 'Single sign-on is not enabled.',
+  sso_misconfigured: 'Single sign-on is not fully configured. Ask an admin to check the SSO settings.',
+  invalid_state: 'The sign-in session expired or was tampered with. Please try again.',
+  idp_error: 'The identity provider refused the sign-in.',
+  discovery_failed: 'The identity provider could not be reached.',
+  token_exchange_failed: 'The identity provider rejected the sign-in.',
+  invalid_id_token: 'The identity provider returned an invalid token.',
+  missing_claims: 'The identity provider did not return the required profile information.',
+  missing_email: 'The identity provider did not return an email address.',
+  domain_not_allowed: 'Your email domain is not allowed to sign in.',
+  identity_mismatch: 'This email is already bound to a different single sign-on identity.',
+  local_account_exists: 'A password account with this email already exists. Ask an admin to enable SSO account linking.',
+  email_unverified: 'Your email address is not verified at the identity provider.',
+  account_inactive: 'This account has been deactivated.',
+  not_provisioned: 'No VynCICD account exists for you. Ask an admin to invite you.',
+  password_login_disabled: 'Password sign-in is disabled. Use single sign-on.',
+  sso_failed: 'Single sign-on failed. Please try again.',
+}

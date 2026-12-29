@@ -75,7 +75,34 @@ export interface Pipeline {
   jenkinsParameters?: Record<string, string>
   argoCdApplication?: string
   argoCdProject?: string
+  // Trigger filters (globs; "!pattern" negates). Absent = legacy `branch` matching.
+  branches?: string[]
+  branchesIgnore?: string[]
+  paths?: string[]
+  pathsIgnore?: string[]
+  tags?: string[]
+  pullRequestTargets?: string[]
+  ownerTeams?: string[]     // team ids; when set only admins or editors in these teams may change/run the pipeline
+  notifications?: PipelineNotifications
   _demo?: boolean
+}
+
+export type NotificationChannel = 'slack' | 'teams' | 'email'
+export interface PipelineNotifications {
+  onSuccess?: boolean
+  onFailure?: boolean
+  onFixed?: boolean
+  onApprovalRequired?: boolean
+  channels: NotificationChannel[]
+  emails?: string[]
+}
+
+export interface PullRequestInfo {
+  number: number
+  url?: string
+  title?: string
+  targetBranch: string
+  sourceRepo?: string
 }
 
 // ─── Pipeline Run ─────────────────────────────────────────────────────────────
@@ -141,6 +168,8 @@ export interface PipelineRun {
   argoCdHealthStatus?: string
   argoCdUrl?: string
   aiTriage?: string
+  pullRequest?: PullRequestInfo
+  untrusted?: boolean       // fork pull request: no vault secrets, no deploy stages
   _demo?: boolean
 }
 
@@ -156,6 +185,8 @@ export interface Environment {
   protected: boolean
   requiresApproval: boolean
   approvers: string[]    // user emails
+  approverTeams?: string[] // team ids whose members may approve gated deploys
+  deployTeams?: string[]   // team ids whose members may manually run deploys here
   variables: Record<string, string>
   createdAt: string
 }

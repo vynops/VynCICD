@@ -10,6 +10,7 @@ import type { Pipeline, Repository, PipelineStage } from '@/lib/data-store'
 import type { Environment } from '@/lib/data-store'
 import type { PipelineTarget } from '@/lib/pipeline-target'
 import SecretsPanel from '@/components/SecretsPanel'
+import PipelineEventsFields, { eventsFormFromPipeline, eventsFormToBody, type PipelineEventsForm } from '@/components/pipelines/PipelineEventsFields'
 
 const STAGE_TYPES = ['run', 'test', 'build', 'scan', 'deploy', 'notify'] as const
 
@@ -160,9 +161,20 @@ function PipelinesPageContent() {
   ])
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const [events, setEvents] = useState<PipelineEventsForm>(eventsFormFromPipeline())
+  const { data: me } = useSWR<{ id: string; email: string; role: 'admin' | 'editor' | 'viewer'; teamIds?: string[] }>('/api/auth/me', fetchJson)
+  const isAdmin = me?.role === 'admin'
+  // Mirrors the server rule in lib/access.ts; the API remains the source of truth.
+  const editProblem = (p: Pipeline): string | null => {
+    if (!me || me.role === 'admin') return null
+    if (me.role !== 'editor') return 'Viewers have read-only access.'
+    if (p.ownerTeams?.length && !p.ownerTeams.some(t => me.teamIds?.includes(t))) return 'Only admins or members of the owning teams can change or run this pipeline.'
+    return null
+  }
 
   function openModal() {
     setEditingId(null)
+    setEvents(eventsFormFromPipeline())
     setForm({ name: '', repoId: repos[0]?.id ?? '', branch: 'main', schedule: '', executionMode: 'native', jenkinsJob: '', jenkinsfilePath: 'Jenkinsfile', jenkinsParameters: '', argoCdApplication: '', argoCdProject: 'vyncicd-test' })
     setStages([
       { ...STAGE_DEFAULTS.lint } as PipelineStage,
@@ -230,6 +242,7 @@ function PipelinesPageContent() {
           argoCdApplication: form.executionMode === 'argocd' ? form.argoCdApplication.trim() : undefined,
           argoCdProject: form.executionMode === 'argocd' ? form.argoCdProject.trim() : undefined,
           environments: stages.filter(s => s.environment).map(s => s.environment!),
+          ...eventsFormToBody(events, isAdmin),
         }),
       })
       if (!res.ok) { const d = await res.json(); setError(d.error ?? 'Failed to create pipeline'); return }
@@ -246,6 +259,7 @@ function PipelinesPageContent() {
     setEditingId(p.id)
     setForm({ name: p.name, repoId: p.repoId, branch: p.branch, schedule: p.schedule ?? '', executionMode: p.executionMode ?? 'native', jenkinsJob: p.jenkinsJob ?? '', jenkinsfilePath: p.jenkinsfilePath ?? 'Jenkinsfile', jenkinsParameters: Object.entries(p.jenkinsParameters ?? {}).map(([key, value]) => `${key}=${value}`).join('\n'), argoCdApplication: p.argoCdApplication ?? '', argoCdProject: p.argoCdProject ?? 'vyncicd-test' })
     setStages(p.stages.map(s => ({ ...s })))
+    setEvents(eventsFormFromPipeline(p))
     setError('')
     setShowModal(true)
   }
@@ -281,6 +295,7 @@ function PipelinesPageContent() {
           argoCdApplication: form.executionMode === 'argocd' ? form.argoCdApplication.trim() : undefined,
           argoCdProject: form.executionMode === 'argocd' ? form.argoCdProject.trim() : undefined,
           environments: stages.filter(s => s.environment).map(s => s.environment!),
+          ...eventsFormToBody(events, isAdmin),
         }),
       })
       if (!res.ok) { const d = await res.json(); setError(d.error ?? 'Failed to save'); return }
@@ -359,7 +374,9 @@ function PipelinesPageContent() {
       <div className="flex justify-end">
         <button
           onClick={openModal}
-          className="flex items-center gap-2 px-3 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-white text-xs font-bold transition-colors">
+          disabled={Boolean(me) && !isAdmin}
+          title={me && !isAdmin ? 'Only admins can create pipelines' : undefined}
+          className="flex items-center gap-2 px-3 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-white text-xs font-bold transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
           <Plus className="w-3.5 h-3.5" /> New Pipeline
         </button>
       </div>
@@ -399,25 +416,28 @@ function PipelinesPageContent() {
                 <div className="flex items-center gap-2">
                   <button
                     onClick={e => { e.stopPropagation(); triggerManual(p.id) }}
-                    disabled={!p.enabled || triggeringId === p.id}
-                    className="text-slate-500 hover:text-emerald-400 transition-colors disabled:opacity-40 disabled:cursor-not-allowed" title={!p.enabled ? 'Enable this pipeline before triggering a run' : triggeringId === p.id ? 'Starting run…' : 'Trigger manual run'}>
+                    disabled={!p.enabled || triggeringId === p.id || Boolean(editProblem(p))}
+                    className="text-slate-500 hover:text-emerald-400 transition-colors disabled:opacity-40 disabled:cursor-not-allowed" title={editProblem(p) ?? (!p.enabled ? 'Enable this pipeline before triggering a run' : triggeringId === p.id ? 'Starting run…' : 'Trigger manual run')}>
                     <Play className="w-3.5 h-3.5" />
                   </button>
                   <button
                     onClick={e => { e.stopPropagation(); openEditModal(p) }}
-                    className="text-slate-500 hover:text-blue-400 transition-colors" title="Edit pipeline">
+                    disabled={Boolean(editProblem(p))}
+                    className="text-slate-500 hover:text-blue-400 transition-colors disabled:opacity-40 disabled:cursor-not-allowed" title={editProblem(p) ?? 'Edit pipeline'}>
                     <Pencil className="w-3.5 h-3.5" />
                   </button>
                   <button
                     onClick={e => { e.stopPropagation(); toggleEnabled(p.id, p.enabled) }}
-                    className={cn('transition-colors', p.enabled ? 'text-emerald-400 hover:text-slate-400' : 'text-slate-600 hover:text-emerald-400')}
-                    title={p.enabled ? 'Disable' : 'Enable'}
+                    disabled={Boolean(editProblem(p))}
+                    className={cn('transition-colors disabled:opacity-40 disabled:cursor-not-allowed', p.enabled ? 'text-emerald-400 hover:text-slate-400' : 'text-slate-600 hover:text-emerald-400')}
+                    title={editProblem(p) ?? (p.enabled ? 'Disable' : 'Enable')}
                   >
                     {p.enabled ? <ToggleRight className="w-4 h-4" /> : <ToggleLeft className="w-4 h-4" />}
                   </button>
                   <button
                     onClick={e => { e.stopPropagation(); deletePipeline(p.id, p.name) }}
-                    className="text-slate-600 hover:text-red-400 transition-colors" title="Delete pipeline">
+                    disabled={Boolean(me) && !isAdmin}
+                    className="text-slate-600 hover:text-red-400 transition-colors disabled:opacity-40 disabled:cursor-not-allowed" title={me && !isAdmin ? 'Only admins can delete pipelines' : 'Delete pipeline'}>
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
                 </div>
@@ -679,6 +699,11 @@ function PipelinesPageContent() {
                   ))}
                 </div>
               </div>}
+
+              <div>
+                <span className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2">Triggers, ownership and notifications</span>
+                <PipelineEventsFields value={events} onChange={setEvents} isAdmin={isAdmin} />
+              </div>
 
               {error && <p className="text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded-lg px-3 py-2">{error}</p>}
             </div>

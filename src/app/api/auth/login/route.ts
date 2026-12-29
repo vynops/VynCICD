@@ -5,6 +5,8 @@ import { createSession, sessionCookieName } from '@/lib/auth'
 import { seedDefaultAdmin } from '@/lib/user-store'
 import { seedIfEmpty } from '@/lib/seed'
 import { recordAuditBestEffort } from '@/lib/audit-store'
+import { getSettings } from '@/lib/settings-store'
+import { passwordLoginAllowed } from '@/lib/oidc'
 
 export async function POST(req: NextRequest) {
   seedDefaultAdmin()
@@ -30,6 +32,11 @@ export async function POST(req: NextRequest) {
   if (!user.active) {
     recordAuditBestEffort(user.id, 'auth.login', 'denied', 'reason=account_inactive', req)
     return NextResponse.json({ error: 'This account has been deactivated.' }, { status: 403 })
+  }
+  const sso = getSettings()
+  if (!passwordLoginAllowed(sso, user)) {
+    recordAuditBestEffort(user.id, 'auth.login', 'denied', 'reason=password_login_disabled', req)
+    return NextResponse.json({ error: `Password sign-in is disabled. Use "Sign in with ${sso.oidcDisplayName || 'SSO'}".` }, { status: 403 })
   }
   const token = await createSession({
     id: user.id, email: user.email, name: user.name, role: user.role,

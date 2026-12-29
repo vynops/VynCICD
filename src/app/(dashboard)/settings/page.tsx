@@ -3,7 +3,7 @@
 import { Suspense, useState, useEffect, useRef } from 'react'
 import { useSearchParams } from 'next/navigation'
 import useSWR from 'swr'
-import { Save, Loader2, Server, Shield, Bell, Bot, BarChart2, Settings2, History, Eye, EyeOff, CheckCircle2, XCircle, Wifi } from 'lucide-react'
+import { Save, Loader2, Server, Shield, Bell, Bot, BarChart2, Settings2, History, Eye, EyeOff, CheckCircle2, XCircle, Wifi, KeyRound } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import type { AppSettings } from '@/lib/settings-store'
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts'
@@ -20,6 +20,7 @@ const TABS = [
   { id: 'pipeline',   label: 'Pipeline',        icon: Settings2 },
   { id: 'security',   label: 'Security Scans',  icon: Shield },
   { id: 'alerts',     label: 'Notifications',   icon: Bell },
+  { id: 'sso',        label: 'Single sign-on',  icon: KeyRound },
   { id: 'ai',         label: 'AI Copilot',      icon: Bot },
   { id: 'dora',       label: 'DORA Targets',    icon: BarChart2 },
   { id: 'history',    label: 'Audit Log',       icon: History },
@@ -388,6 +389,65 @@ function SettingsContent() {
               <Toggle checked={form.secretScanEnabled ?? true} onChange={v => update('secretScanEnabled', v)} label="Enable secret detection in source code" />
               <Toggle checked={form.sbomEnabled ?? true} onChange={v => update('sbomEnabled', v)} label="Generate SBOM per build" />
               <Toggle checked={form.blockOnCriticalCves ?? true} onChange={v => update('blockOnCriticalCves', v)} label="Block build on CRITICAL/HIGH vulnerabilities or detected secrets" />
+            </div>
+          </>
+        )}
+
+        {/* ── Single sign-on ── */}
+        {tab === 'sso' && (
+          <>
+            <h3 className="text-sm font-semibold text-white">Single sign-on (OpenID Connect)</h3>
+            <p className="text-xs text-slate-500">
+              Works with Keycloak, Okta, Microsoft Entra ID, Google, Dex and GitLab. For LDAP / Active Directory, connect the directory to Keycloak or Dex and point VynCICD at that OIDC issuer.
+            </p>
+            <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-3 text-xs space-y-1">
+              <p className="text-slate-400">Redirect URI to register in your identity provider:</p>
+              {form.publicUrl?.trim()
+                ? <code className="block text-emerald-400 break-all">{form.publicUrl.trim().replace(/\/+$/, '')}/api/auth/oidc/callback</code>
+                : <p className="text-amber-400">Set the Public VynCICD URL (Pipeline → Git Commit Status) first; it forms the redirect URI.</p>}
+            </div>
+            <Toggle checked={form.oidcEnabled ?? false} onChange={v => update('oidcEnabled', v)} label="Enable single sign-on" />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <Field label="Button label" desc='Shown on the login page as "Sign in with …".'>
+                <Input value={form.oidcDisplayName ?? ''} onChange={v => update('oidcDisplayName', v)} placeholder="Okta" />
+              </Field>
+              <Field label="Issuer URL" desc="Discovery uses <issuer>/.well-known/openid-configuration. Entra ID needs the tenant issuer (…/<tenant>/v2.0).">
+                <Input value={form.oidcIssuerUrl ?? ''} onChange={v => update('oidcIssuerUrl', v)} placeholder="https://idp.example.com/realms/main" />
+              </Field>
+              <Field label="Client ID">
+                <Input value={form.oidcClientId ?? ''} onChange={v => update('oidcClientId', v)} placeholder="vyncicd" />
+              </Field>
+              <Field label="Client secret" desc="Leave empty for a public client (PKCE only).">
+                <RevealInput value={form.oidcClientSecret ?? ''} onChange={v => update('oidcClientSecret', v)} placeholder="" />
+              </Field>
+              <Field label="Scopes" desc='Space separated; must include "openid".'>
+                <Input value={form.oidcScopes ?? ''} onChange={v => update('oidcScopes', v)} placeholder="openid profile email" />
+              </Field>
+              <Field label="Groups claim" desc="Claim holding group names (dotted path allowed, e.g. realm_access.roles).">
+                <Input value={form.oidcGroupsClaim ?? ''} onChange={v => update('oidcGroupsClaim', v)} placeholder="groups" />
+              </Field>
+              <Field label="Allowed email domains" desc="Comma separated. Empty allows any domain.">
+                <Input value={form.oidcAllowedDomains ?? ''} onChange={v => update('oidcAllowedDomains', v)} placeholder="example.com" />
+              </Field>
+              <Field label="Default role" desc="Role for new users when no group mapping matches.">
+                <select value={form.oidcDefaultRole ?? 'viewer'} onChange={e => update('oidcDefaultRole', e.target.value as AppSettings['oidcDefaultRole'])}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white focus:outline-none focus:border-emerald-500/50">
+                  <option value="viewer">Viewer</option>
+                  <option value="editor">Developer (editor)</option>
+                  <option value="admin">Admin</option>
+                </select>
+              </Field>
+            </div>
+            <Field label="Group → role mapping" desc="One rule per line, group=viewer|editor|admin. The highest matching role wins and is re-applied at every sign-in. Leave empty to manage roles in VynCICD.">
+              <textarea value={form.oidcRoleMapping ?? ''} onChange={e => update('oidcRoleMapping', e.target.value)} rows={4}
+                placeholder={'vyncicd-admins=admin\nvyncicd-developers=editor'}
+                className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-sm text-white font-mono placeholder-slate-600 focus:outline-none focus:border-emerald-500/50" />
+            </Field>
+            <div className="space-y-3">
+              <Toggle checked={form.oidcAutoProvision ?? true} onChange={v => update('oidcAutoProvision', v)} label="Create accounts automatically on first sign-in" />
+              <Toggle checked={form.oidcLinkByEmail ?? false} onChange={v => update('oidcLinkByEmail', v)} label="Link existing password accounts with a matching verified email" />
+              <Toggle checked={form.oidcAllowPasswordLogin ?? true} onChange={v => update('oidcAllowPasswordLogin', v)} label="Allow password sign-in for non-admin users" />
+              <p className="text-[10px] text-slate-600">Admins can always sign in with their password as a break-glass path.</p>
             </div>
           </>
         )}

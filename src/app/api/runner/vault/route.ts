@@ -22,6 +22,8 @@ export async function GET(req: NextRequest) {
     || !earlierStagesClear(run, stageIdx, environments)) {
     return NextResponse.json({ error: 'Secrets are only released to a stage that is executing.' }, { status: 409 })
   }
+  // Pull requests from forks run untrusted code: never release secrets to them.
+  if (run.untrusted) return NextResponse.json({ variables: {} }, { headers: { 'Cache-Control': 'no-store' } })
   try {
     const secrets = secretsForRun({ pipelineId: run.pipelineId, stages: [stage] })
     const variables = { ...secrets.pipeline, ...(stage.environment ? secrets.environments[stage.environment] ?? {} : {}) }

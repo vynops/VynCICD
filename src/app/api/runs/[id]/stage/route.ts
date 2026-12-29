@@ -6,6 +6,7 @@ import { createIncident, loadIncidents } from '@/lib/oncall-store'
 import { getSettings } from '@/lib/settings-store'
 import { notifyBuildFailed, notifyBuildSucceeded, notifyDeployFailed, notifyIncidentOpened } from '@/lib/notifier'
 import { recordAuditBestEffort } from '@/lib/audit-store'
+import { approverTeamRefs } from '@/lib/team-store'
 
 function authRunner(req: NextRequest): boolean {
   return runnerTokenValid(req.headers.get('x-runner-token'))
@@ -68,6 +69,10 @@ export async function POST(
 
   const environments = loadEnvironments()
   const target = run.stages[stageIdx]
+  if (run.untrusted && target.type === 'deploy' && body.status !== 'skipped') {
+    recordAuditBestEffort('runner', 'pipeline.run.stage', 'denied', `run=${id};stage=${body.stage};reason=untrusted_run`, req)
+    return NextResponse.json({ error: 'Deploy stages never run for pull requests from forks.', code: 'untrusted_run' }, { status: 409 })
+  }
   if (body.status === 'running' && target.approval?.status === 'rejected') {
     return NextResponse.json({ error: 'Stage approval was rejected.', code: 'approval_rejected' }, { status: 409 })
   }
@@ -91,7 +96,7 @@ export async function POST(
         run.stages[stageIdx] = {
           ...target,
           status: 'pending',
-          approval: pendingApproval(reason, stageApprovers(target, environments)),
+          approval: pendingApproval(reason, stageApprovers(target, environments, approverTeamRefs(environments))),
         }
         updateRun(id, { stages: run.stages, status: 'awaiting_approval' })
         recordAuditBestEffort('runner', 'pipeline.run.approval_requested', 'pending',
@@ -181,13 +186,15 @@ export async function POST(
     }
   }
 
-  // Fire notifications for terminal transitions only once per run transition
+  // Fire notifications for terminal transitions only once per run transition.
+  // Pipelines with their own notification settings are notified by the run status listener instead.
   if (run.status !== runStatus) {
     const emails = recipientsFromSettings()
+    const ownNotifications = Boolean(loadPipelines().find(p => p.id === run.pipelineId)?.notifications)
     if (runStatus === 'failed') {
       const failedStage = run.stages.find(s => s.status === 'failed')
       const errText = failedStage?.logs?.slice(-1)[0] ?? `Stage "${failedStage?.name ?? 'unknown'}" failed`
-      notifyBuildFailed({
+      if (!ownNotifications) notifyBuildFailed({
         pipeline: run.pipelineName,
         repo: run.repoFullName,
         branch: run.branch,
@@ -223,7 +230,7 @@ export async function POST(
       }
     }
 
-    if (runStatus === 'success') {
+    if (runStatus === 'success' && !ownNotifications) {
       notifyBuildSucceeded({
         pipeline: run.pipelineName,
         repo: run.repoFullName,

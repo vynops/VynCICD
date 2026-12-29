@@ -10,5 +10,7 @@ export async function register() {
     const { getSettings } = await import('./lib/settings-store')
     const { publishCommitStatus } = await import('./lib/commit-status')
     onRunStatusChange(run => { void publishCommitStatus(run, getSettings()) })
+    const { registerPipelineNotifications } = await import('./lib/pipeline-notifications')
+    registerPipelineNotifications()
   }
 }

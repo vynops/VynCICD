@@ -3,6 +3,8 @@ import { requireRole } from '@/lib/auth'
 import { loadEnvironments, saveEnvironments } from '@/lib/data-store'
 import { pipelinesUsingEnvironment, validateEnvironment } from '@/lib/clusters'
 import { recordAuditBestEffort } from '@/lib/audit-store'
+import { parseEnvironmentTeams } from '@/lib/access'
+import { loadTeams } from '@/lib/team-store'
 import { deleteScopeSecrets, listSecrets } from '@/lib/vault-store'
 
 export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -19,6 +21,8 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     recordAuditBestEffort(auth.id, 'environment.update', 'denied', `environment=${envs[idx].name};reason=${result.status}`, req)
     return NextResponse.json({ error: result.error }, { status: result.status })
   }
+  const teams = parseEnvironmentTeams(body, () => new Set(loadTeams().map(t => t.id)))
+  if ('error' in teams) return NextResponse.json({ error: teams.error }, { status: 400 })
   const current = envs[idx]
   if (result.value.name !== current.name) {
     const users = pipelinesUsingEnvironment(current.name)
@@ -36,6 +40,10 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
   const { k8sNamespace: _legacyNamespace, ...rest } = current
   void _legacyNamespace
   envs[idx] = { ...rest, ...result.value }
+  for (const [field, value] of Object.entries(teams.value) as [keyof typeof teams.value, string[] | undefined][]) {
+    if (value === undefined) delete envs[idx][field]
+    else envs[idx][field] = value
+  }
   saveEnvironments(envs)
   recordAuditBestEffort(auth.id, 'environment.update', 'succeeded', `environment=${envs[idx].name};cluster=${envs[idx].clusterName}`, req)
   return NextResponse.json(envs[idx])

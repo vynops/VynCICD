@@ -17,6 +17,8 @@ export interface User {
   mustChangePassword: boolean
   sessionVersion: number
   superAdmin?: boolean
+  authProvider?: 'local' | 'oidc'
+  externalId?: string     // OIDC subject (sub) bound to this account
 }
 
 const DATA_DIR = path.join(process.cwd(), 'data')
@@ -184,4 +186,46 @@ export function seedDefaultAdmin(): void {
     superAdmin: true,
   }
   writeUsers([admin])
+}
+
+/** Creates an account for a single sign-on identity. Its random password is never revealed, so it cannot sign in with a password. */
+export function createExternalUser(data: { email: string; name: string; role: UserRole; externalId: string }): User {
+  const users = readUsers()
+  if (users.find(u => u.email.toLowerCase() === data.email.toLowerCase())) throw new Error('Email already exists')
+  const { hash, salt } = hashPassword(crypto.randomBytes(32).toString('base64url'))
+  const user: User = {
+    id: crypto.randomUUID(),
+    email: data.email,
+    name: data.name,
+    role: data.role,
+    passwordHash: hash,
+    passwordSalt: salt,
+    createdAt: new Date().toISOString(),
+    active: true,
+    mustChangePassword: false,
+    sessionVersion: 0,
+    authProvider: 'oidc',
+    externalId: data.externalId,
+  }
+  users.push(user)
+  writeUsers(users)
+  return user
+}
+
+/** Records a successful single sign-on: binds the identity and applies the mapped role and profile name. */
+export function recordExternalLogin(id: string, update: { externalId: string; name?: string; role?: UserRole }): User {
+  const users = readUsers()
+  const user = users.find(u => u.id === id)
+  if (!user) throw new Error('User not found')
+  user.authProvider = 'oidc'
+  user.externalId = update.externalId
+  if (update.name) user.name = update.name
+  if (update.role && update.role !== user.role) {
+    const otherActiveAdmins = users.filter(u => u.id !== id && u.role === 'admin' && u.active).length
+    // The super-admin and the last active admin keep admin, so an IdP change cannot lock everyone out.
+    if (user.superAdmin !== true && (user.role !== 'admin' || otherActiveAdmins > 0)) user.role = update.role
+  }
+  user.lastLogin = new Date().toISOString()
+  writeUsers(users)
+  return user
 }

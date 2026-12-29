@@ -5,6 +5,9 @@ import { syncArgoApplication } from '@/lib/argocd'
 
 export type RunContext = Pick<PipelineRun,
   'repoFullName' | 'branch' | 'commit' | 'commitSha' | 'commitMessage' | 'author' | 'authorEmail' | 'trigger' | 'cloneUrl' | 'provider'>
+  & Partial<Pick<PipelineRun, 'pullRequest' | 'untrusted'>>
+
+const UNTRUSTED_DEPLOY_LOG = 'Skipped: deploy stages never run for pull requests from forks (untrusted code).'
 
 /** Create a run for the pipeline and hand it to its execution engine.
  *  Native runs stay pending for the runner; Jenkins and Argo CD runs are dispatched here. */
@@ -24,6 +27,7 @@ export async function startPipelineRun(pipeline: Pipeline, context: RunContext, 
     status: 'pending',
     logs: [],
     retries: 0,
+    ...(context.untrusted && s.type === 'deploy' ? { status: 'skipped' as const, logs: [UNTRUSTED_DEPLOY_LOG] } : {}),
   }))
 
   const run = addRun({

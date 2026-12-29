@@ -5,6 +5,8 @@ import { deployStageProblems } from '@/lib/clusters'
 import { getSettings } from '@/lib/settings-store'
 import { startPipelineRun } from '@/lib/pipeline-dispatch'
 import { recordAuditBestEffort } from '@/lib/audit-store'
+import { deployAccessProblem, pipelineEditProblem, usesTeams } from '@/lib/access'
+import { loadTeamRefs } from '@/lib/team-store'
 
 export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const auth = await requireRole(req, 'editor')
@@ -26,12 +28,22 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     recordAuditBestEffort(auth.id, 'pipeline.run.trigger', 'denied', `pipeline=${id};reason=disabled`, req)
     return NextResponse.json({ error: 'Pipeline is disabled' }, { status: 409 })
   }
+  const isNative = (pipeline.executionMode ?? 'native') === 'native'
+  const envs = isNative ? loadEnvironments() : []
+  const teamScoped = usesTeams(pipeline, envs)
+  const teams = teamScoped ? loadTeamRefs() : []
+  // requireRole already enforced editor; team ownership only narrows access when configured.
+  const accessProblem = !teamScoped ? null
+    : pipelineEditProblem(auth, pipeline, teams) ?? (isNative ? deployAccessProblem(auth, pipeline, envs, teams) : null)
+  if (accessProblem) {
+    recordAuditBestEffort(auth.id, 'pipeline.run.trigger', 'denied', `pipeline=${id};reason=team_access`, req)
+    return NextResponse.json({ error: accessProblem }, { status: 403 })
+  }
   if (pipeline.executionMode === 'argocd' && !pipeline.argoCdApplication?.trim()) {
     recordAuditBestEffort(auth.id, 'pipeline.run.trigger', 'failed', `pipeline=${id};reason=argocd_application_missing`, req)
     return NextResponse.json({ error: 'Configure an Argo CD application before triggering this pipeline.' }, { status: 400 })
   }
-  if ((pipeline.executionMode ?? 'native') === 'native') {
-    const envs = loadEnvironments()
+  if (isNative) {
     const problems = deployStageProblems(pipeline.stages, envs)
     if (problems.length) {
       recordAuditBestEffort(auth.id, 'pipeline.run.trigger', 'denied', `pipeline=${id};reason=invalid_deploy_target`, req)
@@ -54,7 +66,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
 
   const run = await startPipelineRun(pipeline, {
     repoFullName: repo?.fullName ?? pipeline.repoFullName,
-    branch: pipeline.branch === '**' ? 'main' : pipeline.branch,
+    branch: pipeline.branch === '**' || /[*?{]/.test(pipeline.branch) ? 'main' : pipeline.branch,
     commit: 'manual',
     commitMessage: 'Manual run triggered',
     author: auth.name,
