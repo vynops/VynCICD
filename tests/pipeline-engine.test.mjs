@@ -496,3 +496,16 @@ test('kubernetes pod and secret manifests keep secrets out of the pod spec', asy
   assert.equal(k.podProgress({ status: { containerStatuses: [{ name: 'build', state: { waiting: { reason: 'ImagePullBackOff' } } }] } }).state, 'error')
   assert.equal(k.podProgress({ status: { phase: 'Pending' } }).state, 'pending')
 })
+
+test('runner heartbeat accepts the runnerId field the runner agent sends', async () => {
+  const seen = []
+  const route = loadTs('src/app/api/runner/heartbeat/route.ts', {
+    '@/lib/server-secrets': { runnerTokenValid: () => true },
+    '@/lib/runner-store': { validRunnerId: id => typeof id === 'string' && id.length > 0, recordHeartbeat: r => { seen.push(r); return r } },
+  })
+  const post = body => route.POST(new Request('http://x/api/runner/heartbeat', { method: 'POST', body: JSON.stringify(body) }))
+  assert.equal((await post({ runnerId: 'host-1', labels: ['linux'] })).status, 200)
+  assert.equal(seen[0].id, 'host-1')
+  assert.equal('runnerId' in seen[0], false)
+  assert.equal((await post({ labels: [] })).status, 400)
+})
