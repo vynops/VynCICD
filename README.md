@@ -2047,16 +2047,38 @@ VynCICD uses two least-privilege service accounts in `default`:
 | Account | Used for | Permissions |
 |---|---|---|
 | `vyncicd-reader` | **Settings -> Kubernetes -> Service Account Token** | ClusterRole `view` (no secrets) |
-| `vyncicd-deployer` | Runner `deploy` stages via the cluster registered under **Environments -> Clusters** | get/list/watch/create/update/patch Deployments, Services, Jobs in `dev`, `staging`, `production` only |
+| `vyncicd-deployer` | Runner `deploy` stages via the cluster registered under **Environments -> Clusters** | create/update/patch/delete Deployments, Services, Ingresses, Jobs; scale Deployments; read Pods (health analysis) - in `dev`, `staging`, `production` only |
 
 Create the deployer and a long-lived token Secret:
 
 ```bash
 kubectl --context k3d-cicd create namespace staging --dry-run=client -o yaml | kubectl --context k3d-cicd apply -f -
 kubectl --context k3d-cicd -n default create serviceaccount vyncicd-deployer
-kubectl --context k3d-cicd create clusterrole vyncicd-deployer \
-  --verb=get,list,watch,create,update,patch \
-  --resource=deployments.apps,services,jobs.batch
+# delete/scale/pods/ingresses are needed by blue-green and canary deploys (cleanup and health analysis)
+kubectl --context k3d-cicd apply -f - <<'EOF'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: vyncicd-deployer }
+rules:
+- apiGroups: [apps]
+  resources: [deployments]
+  verbs: [get, list, watch, create, update, patch, delete]
+- apiGroups: [apps]
+  resources: [deployments/scale]
+  verbs: [get, update, patch]
+- apiGroups: [""]
+  resources: [services]
+  verbs: [get, list, watch, create, update, patch, delete]
+- apiGroups: [""]
+  resources: [pods]
+  verbs: [get, list, watch]
+- apiGroups: [networking.k8s.io]
+  resources: [ingresses]
+  verbs: [get, list, watch, create, update, patch, delete]
+- apiGroups: [batch]
+  resources: [jobs]
+  verbs: [get, list, watch, create, update, patch]
+EOF
 for ns in dev staging production; do
   kubectl --context k3d-cicd -n $ns create rolebinding vyncicd-deployer \
     --clusterrole=vyncicd-deployer --serviceaccount=default:vyncicd-deployer

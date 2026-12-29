@@ -583,9 +583,11 @@ export async function deployCanary(ctx, objects) {
   const stableReplicas = Number.isInteger(stable.spec?.replicas) ? stable.spec.replicas : 1
   const canaryName = `${name}-canary`
   const cleanup = async () => {
-    if (ingressMode) await remove(ctx, 'ingress', `${ingressName}-canary`, liveIngress.metadata?.namespace ?? ns)
-    await remove(ctx, 'deployment', canaryName, ns)
-    if (ingressMode) await remove(ctx, 'service', `${t.service.metadata.name}-canary`, t.service.metadata?.namespace ?? ns)
+    let removed = true
+    if (ingressMode) removed = await remove(ctx, 'ingress', `${ingressName}-canary`, liveIngress.metadata?.namespace ?? ns) && removed
+    removed = await remove(ctx, 'deployment', canaryName, ns) && removed
+    if (ingressMode) removed = await remove(ctx, 'service', `${t.service.metadata.name}-canary`, t.service.metadata?.namespace ?? ns) && removed
+    return removed
   }
 
   ensureTime(ctx, steps.reduce((sum, s) => sum + durationSeconds(s.pause, 0), 0), 'the canary pauses')
@@ -616,8 +618,10 @@ export async function deployCanary(ctx, objects) {
       status: ok ? 'passed' : 'failed', at: new Date(ctx.now()).toISOString(),
     })
     if (!ok) {
-      await cleanup()
-      return { ...finish(ctx, 'rolled_back', `${phase} failed analysis; canary removed, stable untouched`), manifest }
+      const removed = await cleanup()
+      return { ...finish(ctx, 'rolled_back', removed
+        ? `${phase} failed analysis; canary removed, stable untouched`
+        : `${phase} failed analysis; stable untouched but the canary could NOT be removed (delete deployment/${canaryName} manually)`), manifest }
     }
   }
 
