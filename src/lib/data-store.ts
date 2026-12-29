@@ -74,6 +74,8 @@ export interface PipelineStage extends DeployStageFields {
   reports?: StageReportSpec
   runsOn?: string[]       // runner labels this stage needs; folded into the run's runsOn
   executor?: StageExecutor
+  uses?: string           // template reference (name@version or ^range); expanded at run creation
+  with?: Record<string, string | number | boolean>  // template inputs for `uses`
 }
 
 export type StageExecutor = 'shell' | 'kubernetes'
@@ -115,6 +117,8 @@ export interface Pipeline {
   definitionPath?: string            // default .vyncicd.yml
   runsOn?: string[]                  // runner labels required for every run of this pipeline
   executor?: StageExecutor           // default executor for stages that do not set one
+  extends?: string                   // pipeline template (name@version) the UI-defined stages extend
+  extendsWith?: Record<string, string | number | boolean>
   // Trigger filters (globs; "!pattern" negates). Absent = legacy `branch` matching.
   branches?: string[]
   branchesIgnore?: string[]
@@ -224,6 +228,7 @@ export interface PipelineRun {
   claimedAt?: string
   pullRequest?: PullRequestInfo
   untrusted?: boolean       // fork pull request: no vault secrets, no deploy stages
+  templates?: string[]      // template versions (name@1.2.3) the stages were expanded from
   _demo?: boolean
 }
 

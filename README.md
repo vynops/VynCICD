@@ -529,6 +529,33 @@ The runner clones Gitea repositories using the URL and token saved in
 `RUNNER_SECRET`. `GITEA_URL` / `GITEA_TOKEN` in the runner's environment are
 used only when those settings are empty. The token is masked in clone error logs.
 
+Stages with `executor: kubernetes` run as pods (see
+[ops/k8s-runner/README.md](ops/k8s-runner/README.md)). Artifacts, cache and
+JUnit reports work there too: inputs are copied into the pod before the command
+starts and declared outputs are copied out before the pod is deleted (this
+needs `pods/exec` in the build namespace Role). Untrusted fork runs never write
+the cache.
+
+**Cancel** on a run page (editors; `POST /api/runs/<id>/cancel`) marks an active
+native run cancelled. The runner stops before the next stage and deletes a
+running build pod within a few seconds; a host stage finishes its current
+command first.
+
+### High availability
+
+Set `VYNCICD_HA=1` together with `VYNCICD_DATABASE_URL` to run two or more
+instances active/passive. The instance holding a PostgreSQL advisory lock is
+the leader: it hydrates from the database, serves traffic and runs the
+background workers. Standbys answer every request, including `/api/health`,
+with `503 {"role":"standby"}`, so a load balancer health check sends traffic
+to the leader only. If the leader loses its lock connection it stops writing
+and exits, and a standby takes over. HA is off by default.
+
+PM2, nginx and HAProxy setups are in [ops/ha/README.md](ops/ha/README.md). For
+Helm, see [deploy/helm/README.md](deploy/helm/README.md) (`ha.enabled`,
+`app.replicas`). [ops/loadtest/README.md](ops/loadtest/README.md) describes a
+dependency-free load test that reports p50/p95/p99 latency and errors.
+
 ---
 
 ## Connect A Repository
@@ -734,6 +761,52 @@ spec:
         - name: my-service
           image: ${K8S_IMAGE}
 ```
+
+### Reusable pipeline templates
+
+Admins and editors publish shared stage sets and whole pipelines on the
+**Templates** page (or `POST /api/templates`). Each template has a name, a kind
+(`stages` or `pipeline`), declared inputs (`name`, `type` string/number/boolean,
+`required`, `default`) and immutable semver versions. A published version can
+only be deprecated, never edited: publish a higher version instead. Ranges and
+`latest` skip deprecated versions; an exact pin still resolves (with a warning).
+
+Use a `stages` template as one entry of `stages:` in `.vyncicd.yml` (or as a
+"uses" stage in a UI pipeline). Its stages are named `<name>-<stage>` (default
+name: the template name) and `needs:` on the entry means "after all of its
+stages":
+
+```yaml
+stages:
+  - name: lint
+    run: npm run lint
+  - name: ci
+    uses: node-build@^1.2      # 1.2.3, ^1.2, ~1.2.3 or latest
+    with: { node: 20 }
+    needs: [lint]
+  - name: package
+    run: npm pack
+    needs: [ci]                # after ci-install and ci-test
+```
+
+A `pipeline` template is the base of a whole pipeline. Stages in the file with
+the same name replace the template's stage; other stages are appended:
+
+```yaml
+extends: service@^1
+with: { env: staging }
+stages:
+  - name: smoke
+    run: ./smoke.sh
+```
+
+Inside a template body, `${{ inputs.<name> }}` is substituted into string
+values only (never keys or YAML structure). Undeclared inputs, wrong types,
+missing required inputs, unknown templates/versions, cycles and nesting deeper
+than 3 levels are validation errors. Expansion happens when the run's
+definition is resolved, so team access, protected environments, approval gates
+and untrusted-fork handling all apply to the expanded stages. Each run records
+the resolved `name@version` list ("Templates:" on the run page).
 
 ---
 

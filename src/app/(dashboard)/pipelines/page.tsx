@@ -12,6 +12,7 @@ import type { PipelineTarget } from '@/lib/pipeline-target'
 import SecretsPanel from '@/components/SecretsPanel'
 import { EMPTY_ENGINE_FORM, PipelineDefinitionFields, type EngineFormState } from '@/components/PipelineDefinitionFields'
 import PipelineEventsFields, { eventsFormFromPipeline, eventsFormToBody, type PipelineEventsForm } from '@/components/pipelines/PipelineEventsFields'
+import { formatTemplateInputs, parseTemplateInputs } from '@/lib/template-spec'
 
 const STAGE_TYPES = ['run', 'test', 'build', 'scan', 'deploy', 'notify'] as const
 const STAGE_INPUT = 'w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white font-mono placeholder-slate-600 focus:outline-none focus:border-emerald-500'
@@ -208,6 +209,7 @@ function PipelinesPageContent() {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [engine, setEngine] = useState<EngineFormState>(EMPTY_ENGINE_FORM)
+  const [templateForm, setTemplateForm] = useState({ extends: '', with: '' })
   const fromRepo = form.executionMode === 'native' && engine.definitionSource === 'repo'
 
   function engineBody() {
@@ -218,6 +220,12 @@ function PipelinesPageContent() {
       runsOn: engine.runsOn.split(',').map(l => l.trim()).filter(Boolean),
       executor: engine.executor,
     }
+  }
+
+  function templateBody() {
+    if (form.executionMode !== 'native' || fromRepo) return {}
+    const ref = templateForm.extends.trim()
+    return { extends: ref, extendsWith: ref ? parseTemplateInputs(templateForm.with) : undefined }
   }
 
   const [events, setEvents] = useState<PipelineEventsForm>(eventsFormFromPipeline())
@@ -234,6 +242,7 @@ function PipelinesPageContent() {
   function openModal() {
     setEditingId(null)
     setEngine(EMPTY_ENGINE_FORM)
+    setTemplateForm({ extends: '', with: '' })
     setEvents(eventsFormFromPipeline())
     setForm({ name: '', repoId: repos[0]?.id ?? '', branch: 'main', schedule: '', executionMode: 'native', jenkinsJob: '', jenkinsfilePath: 'Jenkinsfile', jenkinsParameters: '', argoCdApplication: '', argoCdProject: 'vyncicd-test' })
     setStages([
@@ -277,7 +286,7 @@ function PipelinesPageContent() {
       setError('Name, repository and branch are required.')
       return
     }
-    if (form.executionMode === 'native' && !fromRepo && stages.length === 0) { setError('Add at least one stage.'); return }
+    if (form.executionMode === 'native' && !fromRepo && stages.length === 0 && !templateForm.extends.trim()) { setError('Add at least one stage.'); return }
     if (form.executionMode === 'native' && !fromRepo) for (const s of stages) {
       if (!s.name.trim()) { setError('All stages must have a name.'); return }
     }
@@ -303,6 +312,7 @@ function PipelinesPageContent() {
           argoCdProject: form.executionMode === 'argocd' ? form.argoCdProject.trim() : undefined,
           environments: stages.filter(s => s.environment).map(s => s.environment!),
           ...engineBody(),
+          ...templateBody(),
           ...eventsFormToBody(events, isAdmin),
         }),
       })
@@ -322,6 +332,7 @@ function PipelinesPageContent() {
     setStages(p.stages.map(s => ({ ...s })))
     setEngine({ definitionSource: p.definitionSource === 'repo' ? 'repo' : 'ui', definitionPath: p.definitionPath ?? EMPTY_ENGINE_FORM.definitionPath, runsOn: (p.runsOn ?? []).join(', '), executor: p.executor ?? '' })
     setEvents(eventsFormFromPipeline(p))
+    setTemplateForm({ extends: p.extends ?? '', with: formatTemplateInputs(p.extendsWith) })
     setError('')
     setShowModal(true)
   }
@@ -333,7 +344,7 @@ function PipelinesPageContent() {
       setError('Name, repository and branch are required.')
       return
     }
-    if (form.executionMode === 'native' && !fromRepo && stages.length === 0) { setError('Add at least one stage.'); return }
+    if (form.executionMode === 'native' && !fromRepo && stages.length === 0 && !templateForm.extends.trim()) { setError('Add at least one stage.'); return }
     if (form.executionMode === 'native' && !fromRepo) for (const s of stages) {
       if (!s.name.trim()) { setError('All stages must have a name.'); return }
     }
@@ -358,6 +369,7 @@ function PipelinesPageContent() {
           argoCdProject: form.executionMode === 'argocd' ? form.argoCdProject.trim() : undefined,
           environments: stages.filter(s => s.environment).map(s => s.environment!),
           ...engineBody(),
+          ...templateBody(),
           ...eventsFormToBody(events, isAdmin),
         }),
       })
@@ -688,6 +700,21 @@ function PipelinesPageContent() {
               )}
 
               {/* Stages */}
+              {form.executionMode === 'native' && !fromRepo && <div className="grid grid-cols-5 gap-2">
+                <input
+                  className="col-span-2 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white font-mono placeholder-slate-600 focus:outline-none focus:border-emerald-500"
+                  placeholder="extends: pipeline-template@^1 (optional)"
+                  value={templateForm.extends}
+                  onChange={e => setTemplateForm(t => ({ ...t, extends: e.target.value }))}
+                />
+                <input
+                  className="col-span-3 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white font-mono placeholder-slate-600 focus:outline-none focus:border-emerald-500 disabled:opacity-50"
+                  placeholder="with: key=value, key2=value2"
+                  disabled={!templateForm.extends.trim()}
+                  value={templateForm.with}
+                  onChange={e => setTemplateForm(t => ({ ...t, with: e.target.value }))}
+                />
+              </div>}
               {form.executionMode === 'native' && !fromRepo && <div>
                 <div className="flex items-center justify-between mb-2">
                   <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Stages</span>
@@ -803,6 +830,24 @@ function PipelinesPageContent() {
                           updateStage(i, { dependsOn: raw.trim() ? raw.split(',').map(v => v.trim()) : undefined })
                         }}
                       />
+                      <div className="flex gap-2">
+                        <input
+                          className="w-2/5 bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-[11px] text-slate-300 font-mono placeholder-slate-600 focus:outline-none focus:border-emerald-500"
+                          placeholder="uses: template@^1 (optional)"
+                          value={stage.uses ?? ''}
+                          onChange={e => updateStage(i, { uses: e.target.value || undefined })}
+                        />
+                        {stage.uses && (
+                          <input
+                            key={`with-${i}-${stage.uses}`}
+                            className="flex-1 bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-[11px] text-slate-300 font-mono placeholder-slate-600 focus:outline-none focus:border-emerald-500"
+                            placeholder="with: key=value, key2=value2"
+                            defaultValue={formatTemplateInputs(stage.with)}
+                            onBlur={e => updateStage(i, { with: parseTemplateInputs(e.target.value) })}
+                          />
+                        )}
+                      </div>
+                      {stage.uses && <p className="text-[10px] text-slate-500">This entry expands into the template&apos;s stages (named <span className="font-mono">{stage.name || 'name'}-&lt;stage&gt;</span>); its type and command are ignored.</p>}
                     </div>
                   ))}
                 </div>

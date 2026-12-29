@@ -9,7 +9,7 @@ To use PostgreSQL, set `VYNCICD_DATABASE_URL` in `.env.local`.
 - Writes are saved asynchronously, one transaction per flush, and only for documents that changed.
 - If a flush fails, it is retried every 2 seconds. `/api/health` shows `storage.backend`, `pendingWrites` and `healthy`.
 - `data/secrets.key` always stays on disk and is never stored in the database.
-- The database must be written by a single app process (PM2 fork mode with one instance).
+- The database must be written by a single app process (PM2 fork mode with one instance). For failover, run a standby with `VYNCICD_HA=1`: see `ops/ha/README.md`.
 - If the database is empty, the app will not start, because that usually means the URL is wrong. To start with an empty database anyway, set `VYNCICD_DATABASE_ALLOW_EMPTY=1`.
 - `VYNCICD_RUN_RETENTION` sets how many runs are kept. The default is 500 and the minimum is 50.
 

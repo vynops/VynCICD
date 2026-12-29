@@ -6,6 +6,7 @@ import { promisify } from 'util'
 import type { AppSettings } from '@/lib/settings-store'
 import type { Pipeline } from '@/lib/data-store'
 import { DEFAULT_DEFINITION_PATH, formatSpecErrors, MAX_DEFINITION_BYTES, parsePipelineYaml, validDefinitionPath, type PipelineSpec, type SpecError } from '@/lib/pipeline-spec'
+import type { PipelineTemplate } from '@/lib/template-spec'
 
 const execFileAsync = promisify(execFile)
 const DEFAULT_GITEA_URL = 'http://localhost:10080'
@@ -78,6 +79,8 @@ export interface ResolveInput {
   repoFullName: string
   ref: string
   environments?: string[]
+  /** Published templates for `uses`/`extends`; omit to reject template references. */
+  templates?: PipelineTemplate[]
 }
 
 /** Fetch and validate a pipeline's repository definition. Never falls back to the UI stages. */
@@ -90,11 +93,12 @@ export async function resolvePipelineDefinition(
   const filePath = pipeline.definitionPath?.trim() || DEFAULT_DEFINITION_PATH
   const file = await reader(input.repoFullName, input.ref, filePath, settings)
   if (!file.ok) return { ok: false, path: filePath, ref: input.ref, error: file.error }
-  const spec = parsePipelineYaml(file.content, { environments: input.environments })
+  const spec = parsePipelineYaml(file.content, { environments: input.environments, templates: input.templates })
   if (!spec.ok) {
     return { ok: false, path: filePath, ref: input.ref, errors: spec.errors,
       error: `Invalid pipeline file at ${file.sha.slice(0, 12)}:\n${formatSpecErrors(spec.errors, filePath)}` }
   }
   return { ok: true, path: filePath, ref: input.ref, sha: file.sha, stages: spec.stages,
-    ...(spec.runsOn ? { runsOn: spec.runsOn } : {}), ...(spec.executor ? { executor: spec.executor } : {}) }
+    ...(spec.runsOn ? { runsOn: spec.runsOn } : {}), ...(spec.executor ? { executor: spec.executor } : {}),
+    ...(spec.templates ? { templates: spec.templates } : {}), ...(spec.warnings ? { warnings: spec.warnings } : {}) }
 }

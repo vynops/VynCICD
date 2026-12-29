@@ -10,7 +10,7 @@ executor lives in `src/agent/k8s-executor.mjs`.
    only references these values through `secretKeyRef`; it never contains them in plain text.
 2. **Pod.** The runner creates a Pod with:
    - `restartPolicy: Never`, `automountServiceAccountToken: false` and `enableServiceLinks: false`;
-   - an `activeDeadlineSeconds` of the stage timeout plus 2 minutes;
+   - an `activeDeadlineSeconds` of the stage timeout plus 2 minutes (plus the 10-minute input wait in files mode);
    - `allowPrivilegeEscalation: false`, the `RuntimeDefault` seccomp profile, and dropped capabilities;
    - an init container `clone` (`RUNNER_K8S_GIT_IMAGE`) that fetches exactly the run's pinned commit
      into an `emptyDir` mounted at `/workspace`. Only this container gets the clone URL;
@@ -22,8 +22,39 @@ executor lives in `src/agent/k8s-executor.mjs`.
    `vyncicd.io/stage` and `vyncicd.io/runner`. When the runner starts, and on SIGTERM/SIGINT, it deletes
    any leftovers that carry its own runner label, for example after a crash.
 
-Artifacts, cache and JUnit reports are not supported on this executor yet; the pipeline validator rejects
-them.
+Artifacts, cache and JUnit reports for `executor: kubernetes` stages are handled in **files mode** below.
+
+## Files mode: artifacts, cache, JUnit reports
+
+When a Kubernetes stage declares `artifacts`, `cache` or `reports.junit`, or depends on earlier stages that
+uploaded artifacts, its pod gets two extra parts. One is a small `collect` sidecar (`RUNNER_K8S_GIT_IMAGE`,
+which provides `sh`, `tar` and `find`) that shares `/workspace`. The other is an in-memory `/vyncicd`
+control volume.
+
+1. **Inputs.** The runner downloads dependency artifacts, then restores a cache hit into a local staging
+   directory. `hashFiles()` cache keys are computed from files read out of the cloned repo in the pod.
+   The runner streams the staging directory into the pod with
+   `kubectl exec -i <pod> -c collect -- tar -xzof - -C /workspace` and then touches `/vyncicd/ready`.
+   The build command waits up to 10 minutes for that file, and exits 125 if it never appears.
+2. **Outputs.** After the build container exits, the runner lists the workspace with
+   `kubectl exec <pod> -c collect -- find ...` and matches the declared artifact, JUnit and cache paths.
+   It copies them out with `kubectl exec -i <pod> -c collect -- tar -czf - -T <list>`. The size of each
+   copy is capped by `RUNNER_ARTIFACT_MAX_MB + RUNNER_CACHE_MAX_MB`. The pod is deleted only after this.
+   Artifacts, reports and cache are then uploaded or saved exactly as for host stages: JUnit reports even
+   from failed stages; artifacts and cache only from successful ones. If declared artifacts cannot be
+   copied out, the stage fails.
+3. **Untrusted (fork) runs** may restore the cache but never write it, and their cache paths are not
+   copied out.
+
+This needs `create`/`get` on `pods/exec` in the build namespace (included in `build-namespace.yaml`).
+
+## Cancelling
+
+`POST /api/runs/<id>/cancel` (the **Cancel run** button on the Runs page, editors only, team ownership
+enforced) marks the run and its unfinished stages `cancelled`. While a build pod runs, the runner polls the
+run every 5 seconds. Once it sees the cancellation, it stops streaming logs and force-deletes the pod
+(`--grace-period=0 --force`), deletes the Secret, and starts no further stages. Late stage or run reports
+from the runner are rejected, so the run stays `cancelled`.
 
 ## Setup
 
@@ -34,8 +65,9 @@ them.
    ```
 
    This creates the following in `vyncicd-builds`:
-   - the `vyncicd-runner` ServiceAccount, with a Role limited to `pods`, `pods/log` and `secrets`
-     (create/get/list/watch/delete; `pods/log` is read-only);
+   - the `vyncicd-runner` ServiceAccount, with a Role limited to `pods`, `pods/log`, `pods/exec` and
+     `secrets` (create/get/list/watch/delete; `pods/log` is read-only; `pods/exec` is create/get and is used
+     to copy files in and out of the `collect` sidecar);
    - a ResourceQuota and a LimitRange;
    - a NetworkPolicy that blocks ingress to build pods;
    - the `baseline` Pod Security level, enforced on the namespace.
@@ -90,6 +122,7 @@ them.
 
 ```sh
 kubectl auth can-i create pods -n vyncicd-builds --as=system:serviceaccount:vyncicd-builds:vyncicd-runner   # yes
+kubectl auth can-i create pods/exec -n vyncicd-builds --as=system:serviceaccount:vyncicd-builds:vyncicd-runner   # yes
 kubectl auth can-i create deployments -n vyncicd-builds --as=system:serviceaccount:vyncicd-builds:vyncicd-runner  # no
 kubectl auth can-i get secrets -n default --as=system:serviceaccount:vyncicd-builds:vyncicd-runner  # no
 kubectl -n vyncicd-builds get pods,secrets -l app.kubernetes.io/managed-by=vyncicd   # empty when idle

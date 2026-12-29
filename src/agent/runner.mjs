@@ -40,6 +40,7 @@ import { giteaCloneSource } from './gitea-source.mjs'
 import { executeDeployStage } from './deploy-stage.mjs'
 import { executeK8sStage, garbageCollect, k8sConfig } from './k8s-executor.mjs'
 import { pruneCache, restoreCache, restoreStageArtifacts, saveCache, uploadJunitReports, uploadStageArtifacts } from './workspace-files.mjs'
+import { runK8sStageWithFiles } from './k8s-files.mjs'
 import { isDagRun, readyStages, runnerLabels, stagesToRestore } from './stage-scheduler.mjs'
 
 const execFileAsync = promisify(execFile)
@@ -101,7 +102,8 @@ function rawApi(apiPath, init = {}) {
 
 /** Per-processRun bookkeeping: stages executed here, artifact restores in progress, scratch dir. */
 function newSession(workDir = path.join(WORKSPACE, `session-${Date.now()}`)) {
-  return { executed: new Set(), restores: new Map(), tmpDir: `${workDir}.tmp` }
+  // executed: stages whose outputs are in this workspace; remote: stages that ran in build pods this session.
+  return { executed: new Set(), remote: new Set(), restores: new Map(), tmpDir: `${workDir}.tmp` }
 }
 
 async function reportStage(runId, stageName, update) {
@@ -111,6 +113,12 @@ async function reportStage(runId, stageName, update) {
 async function pushLogs(runId, stageName, lines) {
   if (!lines.length) return
   return apiFetch(`/api/runs/${runId}/logs`, { method: 'POST', body: JSON.stringify({ stage: stageName, lines }) })
+}
+
+/** True when a user cancelled the run (POST /api/runs/:id/cancel). Errors count as "not cancelled". */
+async function runCancelled(runId) {
+  const run = await apiFetch(`/api/runs/${encodeURIComponent(runId)}`).catch(() => null)
+  return run?.status === 'cancelled'
 }
 
 async function getRuntimeSettings() {
@@ -257,6 +265,7 @@ async function executeStage(run, stage, workDir, settings, session = newSession(
       return { status: 'awaiting_approval', exitCode: 0 }
     }
     if (err.status === 409 && err.code === 'approval_rejected') return { status: 'cancelled', exitCode: 0 }
+    if (err.status === 409 && err.code === 'run_not_active' && await runCancelled(runId)) return { status: 'cancelled', exitCode: 0 }
     throw err
   }
   console.log(`[runner] stage=${name} type=${type} starting`)
@@ -268,6 +277,8 @@ async function executeStage(run, stage, workDir, settings, session = newSession(
   const timeoutMs = Math.max(1000, Number(stage.timeoutMinutes ?? settings.defaultTimeoutMinutes) * 60000)
   let stageSecrets = {}
   let cacheState = null
+  let cancelled = false
+  let k8sFiles = null
   const shellStage = type === 'run' || type === 'test' || type === 'build'
   // Fork pull requests run untrusted code: on the host it could read the runner's own credentials
   // (/proc/$PPID/environ, kubeconfig), so it goes to an isolated build pod or is refused.
@@ -284,9 +295,9 @@ async function executeStage(run, stage, workDir, settings, session = newSession(
     mask = secretMasker(Object.values(stageSecrets))
 
     if (!onK8s) {
-      // Outputs of earlier stages that ran in another session (e.g. before an approval gate) or that this
-      // stage needs; restored once per session even when parallel stages share them.
-      for (const dep of stagesToRestore(run, name, session.executed)) {
+      // Outputs of earlier stages that ran in another session (e.g. before an approval gate), or in a build
+      // pod, that this stage needs; restored once per session even when parallel stages share them.
+      for (const dep of stagesToRestore(run, name, session.executed, { executedElsewhere: session.remote })) {
         if (!session.restores.has(dep)) {
           session.restores.set(dep, restoreStageArtifacts(rawApi, { run, stageNames: [dep], workDir, tmpDir: session.tmpDir }))
         }
@@ -305,12 +316,25 @@ async function executeStage(run, stage, workDir, settings, session = newSession(
     if (onK8s) {
       if (!K8S_ENABLED) throw new Error('stage requires the Kubernetes executor but RUNNER_K8S_ENABLED is not set on this runner')
       const { url: gitUrl } = giteaCloneSource(settings, process.env, run.repoFullName)
-      const result = await executeK8sStage({
-        run, stage, runnerId: RUNNER_ID, gitUrl, timeoutMs, onLines,
-        variables: { ...ciVars(run), ...stageSecrets },
+      // Each pod starts from a fresh clone, so every dependency's artifacts are restored into it.
+      const deps = stagesToRestore(run, name, new Set(), { executedElsewhere: new Set([...session.executed, ...session.remote]) })
+      k8sFiles = await runK8sStageWithFiles({
+        run, stage, deps, api: rawApi, cacheDir: CACHE_DIR, tmpDir: session.tmpDir, env, onLines,
+        maxBytes: ARTIFACT_MAX_BYTES + CACHE_MAX_BYTES,
+        execute: extra => executeK8sStage({
+          run, stage, runnerId: RUNNER_ID, gitUrl, timeoutMs, onLines,
+          variables: { ...ciVars(run), ...stageSecrets },
+          shouldCancel: () => runCancelled(runId),
+          ...extra,
+        }),
       })
+      const result = k8sFiles.result
       exitCode = result.exitCode
       durationMs = result.durationMs
+      cacheState = k8sFiles.cacheState
+      cancelled = result.cancelled === true
+      // Declared artifacts that could not be copied out fail the stage, as an upload failure does on the host.
+      if (result.collectError && exitCode === 0 && stage.artifacts?.paths?.length) exitCode = 1
 
     } else if (type === 'run' || type === 'test' || type === 'build') {
       const shellCmd = stage.run ?? `echo "no run command for ${name}"`
@@ -355,14 +379,16 @@ async function executeStage(run, stage, workDir, settings, session = newSession(
   }
 
   // Post-stage outputs are uploaded while the stage is still "running" on the server. Test reports are
-  // collected even from failing stages; artifacts and cache only from successful ones.
-  if (!onK8s) {
+  // collected even from failing stages; artifacts and cache only from successful ones. Kubernetes stages
+  // upload from the directory their outputs were copied into.
+  const filesDir = onK8s ? k8sFiles?.filesDir : workDir
+  if (filesDir && !cancelled) {
     if (stage.reports?.junit) {
-      try { onLines(await uploadJunitReports(rawApi, { run, stage, workDir })) } catch (err) { onLines([`[reports] upload failed: ${err.message}`]) }
+      try { onLines(await uploadJunitReports(rawApi, { run, stage, workDir: filesDir })) } catch (err) { onLines([`[reports] upload failed: ${err.message}`]) }
     }
     if (exitCode === 0 && !skipped && stage.artifacts?.paths?.length) {
       try {
-        const line = await uploadStageArtifacts(rawApi, { run, stage, workDir, tmpDir: session.tmpDir, maxBytes: ARTIFACT_MAX_BYTES })
+        const line = await uploadStageArtifacts(rawApi, { run, stage, workDir: filesDir, tmpDir: session.tmpDir, maxBytes: ARTIFACT_MAX_BYTES })
         if (line) onLines([line])
       } catch (err) {
         onLines([`[artifacts] upload failed: ${err.message}`])
@@ -372,7 +398,7 @@ async function executeStage(run, stage, workDir, settings, session = newSession(
     // Untrusted (fork) runs may read the cache but never write it, so they cannot poison trusted builds.
     if (exitCode === 0 && cacheState && !cacheState.hit && run.untrusted !== true) {
       try {
-        onLines([await saveCache({ cacheDir: CACHE_DIR, run, stage, workDir, id: cacheState.id, key: cacheState.key, maxBytes: CACHE_MAX_BYTES })])
+        onLines([await saveCache({ cacheDir: CACHE_DIR, run, stage, workDir: filesDir, id: cacheState.id, key: cacheState.key, maxBytes: CACHE_MAX_BYTES })])
         const removed = pruneCache(CACHE_DIR, CACHE_MAX_BYTES)
         if (removed) onLines([`[cache] pruned ${removed} old entr${removed === 1 ? 'y' : 'ies'}`])
       } catch (err) {
@@ -380,20 +406,31 @@ async function executeStage(run, stage, workDir, settings, session = newSession(
       }
     }
   }
-  session.executed.add(name)
+  k8sFiles?.cleanup()
+  ;(onK8s ? session.remote : session.executed).add(name)
   clearInterval(flushTimer)
   await flush()
+
+  if (cancelled) {
+    console.log(`[runner] stage=${name} cancelled`)
+    return { status: 'cancelled', exitCode: 130 }
+  }
 
   const finishedAt = new Date().toISOString()
   const status = skipped ? 'skipped' : (exitCode === 0 ? 'success' : (stage.allowFailure ? 'skipped' : 'failed'))
 
-  await reportStage(runId, name, {
-    status,
-    finishedAt,
-    durationMs,
-    exitCode,
-    ...(deploymentReport && status === 'success' ? { deployment: deploymentReport } : {}),
-  })
+  try {
+    await reportStage(runId, name, {
+      status,
+      finishedAt,
+      durationMs,
+      exitCode,
+      ...(deploymentReport && status === 'success' ? { deployment: deploymentReport } : {}),
+    })
+  } catch (err) {
+    if (err.status === 409 && err.code === 'run_not_active' && await runCancelled(runId)) return { status: 'cancelled', exitCode }
+    throw err
+  }
 
   console.log(`[runner] stage=${name} status=${status} exitCode=${exitCode} duration=${durationMs}ms`)
   return { status, exitCode }

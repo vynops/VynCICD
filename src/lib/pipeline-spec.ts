@@ -1,7 +1,11 @@
-import { isMap, isScalar, isSeq, LineCounter, parseDocument, type Pair, type YAMLMap } from 'yaml'
+import { isMap, isScalar, isSeq, LineCounter, parse as parseYaml, parseDocument, stringify as stringifyYaml, type Pair, type YAMLMap } from 'yaml'
 import type { DeployStageFields, PipelineStage, StageExecutor } from '@/lib/data-store'
 import { findCycle } from '@/lib/stage-graph'
 import { deployDefinitionProblems, normalizeDeployFields } from '@/lib/deploy-spec'
+import {
+  MAX_TEMPLATE_BYTES, MAX_TEMPLATE_DEPTH, resolveInputs, resolveTemplateRef, sampleInputs, substituteInputs,
+  type InputValue, type PipelineTemplate, type TemplateInput, type TemplateKind,
+} from '@/lib/template-spec'
 
 // Pipeline-as-code: parse and validate a repository pipeline file (default .vyncicd.yml) into stages.
 // Pure (no fs/network) so the server, the validate API and tests share one implementation.
@@ -13,7 +17,8 @@ export const EXECUTORS: StageExecutor[] = ['shell', 'kubernetes']
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/
 export const LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/
 
-const TOP_KEYS = ['version', 'runsOn', 'executor', 'stages'] as const
+const TOP_KEYS = ['version', 'runsOn', 'executor', 'stages', 'extends', 'with'] as const
+const USES_KEYS = ['uses', 'with', 'name', 'needs'] as const
 const STAGE_KEYS = ['name', 'type', 'run', 'image', 'manifest', 'environment', 'allowFailure', 'timeoutMinutes',
   'retryCount', 'needs', 'artifacts', 'cache', 'reports', 'runsOn', 'executor',
   'deployTool', 'chart', 'chartVersion', 'release', 'namespace', 'valuesFiles', 'set', 'helmTimeout', 'overlay'] as const
@@ -25,6 +30,9 @@ export interface PipelineSpec {
   stages: PipelineStage[]
   runsOn?: string[]
   executor?: StageExecutor
+  /** Resolved template versions (`name@1.2.3`) the stages were expanded from. */
+  templates?: string[]
+  warnings?: string[]
 }
 
 export type SpecResult = ({ ok: true } & PipelineSpec) | { ok: false; errors: SpecError[] }
@@ -32,6 +40,133 @@ export type SpecResult = ({ ok: true } & PipelineSpec) | { ok: false; errors: Sp
 export interface SpecOptions {
   /** Known environment names; when given, deploy stages must target one of them. */
   environments?: string[]
+  /** Published templates for `uses:` stages and `extends:`; when absent, template references are rejected. */
+  templates?: PipelineTemplate[]
+  /** Internal: template names currently being expanded (cycle and depth detection). */
+  templateChain?: string[]
+}
+
+interface StageGroup { group: true; name: string; needs?: string[]; stages: PipelineStage[]; node: unknown }
+
+type TemplateLoad = { ok: true; spec: PipelineSpec; ref: string; refs: string[]; warnings: string[] } | { ok: false; errors: string[] }
+
+/** Resolve a template reference, check and substitute its inputs, and parse its body (recursively). */
+function loadTemplate(ref: unknown, given: unknown, kind: TemplateKind, label: string, options: SpecOptions): TemplateLoad {
+  if (!options.templates) return { ok: false, errors: [`${label}: templates are not available here.`] }
+  const chain = options.templateChain ?? []
+  const resolved = resolveTemplateRef(options.templates, ref)
+  if (!resolved.ok) return { ok: false, errors: [`${label}: ${resolved.error}`] }
+  const { template, version } = resolved
+  if (chain.includes(template.name)) return { ok: false, errors: [`${label}: template cycle ${[...chain, template.name].join(' -> ')}.`] }
+  if (chain.length >= MAX_TEMPLATE_DEPTH) return { ok: false, errors: [`${label}: templates can be nested at most ${MAX_TEMPLATE_DEPTH} levels deep (${[...chain, template.name].join(' -> ')}).`] }
+  if (template.kind !== kind) {
+    return { ok: false, errors: [`${label}: template "${template.name}" is a ${template.kind} template; ${kind === 'stages' ? '"uses" needs a stages template' : '"extends" needs a pipeline template'}.`] }
+  }
+  const inputs = resolveInputs(version.inputs, given, `${label} (${resolved.ref})`)
+  if (!inputs.ok) return { ok: false, errors: inputs.errors }
+  const body = expandTemplateBody(version.body, template.kind, version.inputs, inputs.values)
+  if (!body.ok) return { ok: false, errors: body.errors.map(e => `${label}: template ${resolved.ref}: ${e}`) }
+  const spec = parsePipelineYaml(body.text, { ...options, templateChain: [...chain, template.name] })
+  if (!spec.ok) return { ok: false, errors: spec.errors.map(e => `${label}: template ${resolved.ref}: ${e.message}`) }
+  return {
+    ok: true, spec, ref: resolved.ref, refs: [resolved.ref, ...(spec.templates ?? [])],
+    warnings: [...(resolved.warning ? [resolved.warning] : []), ...(spec.warnings ?? [])],
+  }
+}
+
+/** Substitute inputs into a template body and return pipeline YAML ready for parsePipelineYaml. */
+function expandTemplateBody(body: string, kind: TemplateKind, declared: TemplateInput[], values: Record<string, InputValue>):
+  { ok: true; text: string } | { ok: false; errors: string[] } {
+  let parsed: unknown
+  try { parsed = parseYaml(body, { uniqueKeys: true }) } catch (error) {
+    return { ok: false, errors: [`YAML syntax: ${(error instanceof Error ? error.message : String(error)).split('\n')[0]}`] }
+  }
+  if (kind === 'stages' && Array.isArray(parsed)) parsed = { stages: parsed }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { ok: false, errors: ['body must be a mapping with a "stages" list.'] }
+  if (kind === 'stages') {
+    const extra = Object.keys(parsed).filter(k => !['stages', 'runsOn', 'executor', 'version'].includes(k))
+    if (extra.length) return { ok: false, errors: [`a stages template may only contain stages, runsOn and executor (found "${extra[0]}").`] }
+  }
+  const errors: string[] = []
+  const substituted = substituteInputs(parsed, values, declared.map(d => d.name), errors)
+  if (errors.length) return { ok: false, errors }
+  return { ok: true, text: stringifyYaml(substituted) }
+}
+
+/**
+ * Validate a template version before publishing: the body must parse as a valid pipeline (kind pipeline) or
+ * stage list (kind stages) with sample input values, and every `${{ inputs.x }}` must be declared.
+ */
+export function templateBodyProblems(kind: TemplateKind, body: string, inputs: TemplateInput[], templates: PipelineTemplate[], selfName?: string): string[] {
+  if (typeof body !== 'string' || !body.trim()) return ['Template body is empty.']
+  if (new TextEncoder().encode(body).length > MAX_TEMPLATE_BYTES) return [`Template body is larger than ${MAX_TEMPLATE_BYTES / 1024} KB.`]
+  const expanded = expandTemplateBody(body, kind, inputs, sampleInputs(inputs))
+  if (!expanded.ok) return expanded.errors
+  const spec = parsePipelineYaml(expanded.text, { templates, templateChain: selfName ? [selfName] : [] })
+  return spec.ok ? [] : spec.errors.map(e => e.message)
+}
+
+/**
+ * Flatten plain stages and expanded template groups. Group stage names are already prefixed; `needs` on a
+ * group name means "after all of that group's final stages". When the result is a DAG but the file listed
+ * stages without `needs` (implicit order), that order is made explicit so it is preserved.
+ */
+function assembleStages(order: (PipelineStage | StageGroup)[]): PipelineStage[] {
+  const isGroup = (x: PipelineStage | StageGroup): x is StageGroup => 'group' in x
+  const groups = order.filter(isGroup)
+  const outerNeeds = order.some(x => isGroup(x) ? !!x.needs : !!x.dependsOn)
+  const dag = outerNeeds || groups.some(g => g.stages.some(s => s.dependsOn))
+  if (!dag) return order.flatMap(x => isGroup(x) ? x.stages : [x])
+
+  const leaves = new Map<string, string[]>()
+  for (const g of groups) {
+    if (!g.stages.some(s => s.dependsOn)) g.stages.forEach((s, i) => { s.dependsOn = i ? [g.stages[i - 1].name] : [] })
+    const used = new Set(g.stages.flatMap(s => s.dependsOn ?? []))
+    leaves.set(g.name, g.stages.filter(s => !used.has(s.name)).map(s => s.name))
+  }
+  const rewire = (deps: string[]) => Array.from(new Set(deps.flatMap(d => leaves.get(d) ?? [d])))
+  const out: PipelineStage[] = []
+  let previous: string[] = []
+  for (const item of order) {
+    if (isGroup(item)) {
+      const after = outerNeeds ? rewire(item.needs ?? []) : previous
+      for (const s of item.stages) {
+        if (!s.dependsOn?.length) s.dependsOn = [...after]
+        out.push(s)
+      }
+      previous = leaves.get(item.name) ?? []
+    } else {
+      item.dependsOn = outerNeeds ? rewire(item.dependsOn ?? []) : [...previous]
+      out.push(item)
+      previous = [item.name]
+    }
+  }
+  return out
+}
+
+/** `extends`: file stages replace template stages of the same name, others are appended after them. */
+function mergeExtends(base: PipelineStage[], own: PipelineStage[]): PipelineStage[] {
+  const merged = base.map(s => ({ ...s }))
+  const dag = merged.some(s => s.dependsOn) || own.some(s => s.dependsOn)
+  const baseLeaves = () => {
+    const used = new Set(merged.flatMap(s => s.dependsOn ?? []))
+    return merged.filter(s => !used.has(s.name)).map(s => s.name)
+  }
+  if (dag && !merged.some(s => s.dependsOn)) merged.forEach((s, i) => { s.dependsOn = i ? [merged[i - 1].name] : [] })
+  const appended: PipelineStage[] = []
+  for (const stage of own) {
+    const idx = merged.findIndex(s => s.name === stage.name)
+    if (idx !== -1) merged[idx] = { ...stage, ...(dag && !stage.dependsOn ? { dependsOn: merged[idx].dependsOn ?? [] } : {}) }
+    else appended.push(stage)
+  }
+  if (dag && appended.length && !own.some(s => s.dependsOn)) {
+    let previous = baseLeaves()
+    for (const s of appended) { s.dependsOn = previous; previous = [s.name] }
+  } else if (dag) {
+    const after = baseLeaves()
+    for (const s of appended) if (!s.dependsOn) s.dependsOn = after
+  }
+  return [...merged, ...appended]
 }
 
 /** True for a safe repository-relative file path (no traversal, no absolute paths, no option-like names). */
@@ -100,19 +235,32 @@ export function parsePipelineYaml(text: string, options: SpecOptions = {}): Spec
   }
 
   const stagesPair = pairs.get('stages')
-  if (!stagesPair) return { ok: false, errors: [...errors, { line: lineOf(root), message: 'Missing required "stages" list.' }] }
-  if (!isSeq(stagesPair.value) || stagesPair.value.items.length === 0) {
+  const extendsPair = pairs.get('extends')
+  const withPair = pairs.get('with')
+  if (withPair && !extendsPair) err(withPair.key, '"with" is only valid together with "extends".')
+  if (!stagesPair && !extendsPair) return { ok: false, errors: [...errors, { line: lineOf(root), message: 'Missing required "stages" list.' }] }
+  if (stagesPair && (!isSeq(stagesPair.value) || stagesPair.value.items.length === 0)) {
     err(stagesPair.value ?? stagesPair.key, '"stages" must be a non-empty list.')
     return { ok: false, errors }
   }
 
   const stages: PipelineStage[] = []
+  const order: (PipelineStage | StageGroup)[] = []
+  const templateRefs: string[] = []
+  let templateFailed = false
+  const warnings: string[] = []
   const nameNodes = new Map<string, unknown>()
   const needsNodes: { stage: string; node: unknown; deps: string[] }[] = []
   const environments = options.environments
+  const stageItems = stagesPair && isSeq(stagesPair.value) ? stagesPair.value.items : []
 
-  stagesPair.value.items.forEach((item, index) => {
+  stageItems.forEach((item, index) => {
     const label = `Stage ${index + 1}`
+    if (isMap(item) && mapPairs(item).has('uses')) {
+      const group = expandUsesStage(item, label)
+      if (group) order.push(group)
+      return
+    }
     if (!isMap(item)) { err(item, `${label} must be a mapping.`); return }
     const sp = mapPairs(item)
     for (const [key, pair] of sp) {
@@ -260,25 +408,142 @@ export function parsePipelineYaml(text: string, options: SpecOptions = {}): Spec
       err(sp.get('environment')!.value, `${stageLabel}: "environment" is only valid on deploy stages.`)
     }
     if (stage.executor === 'kubernetes' && !runnable) err(executorStage!.value, `${stageLabel}: the kubernetes executor is only available for run, test and build stages.`)
-    const effective = runnable ? stage.executor ?? executor : undefined
-    if (effective === 'kubernetes' && (stage.artifacts || stage.cache || stage.reports)) {
-      err(item, `${stageLabel}: artifacts, cache and reports are not supported with the kubernetes executor yet.`)
-    }
     stages.push(stage)
+    order.push(stage)
   })
 
-  const names = new Set(stages.map(s => s.name))
+  function expandUsesStage(item: YAMLMap, label: string): StageGroup | null {
+    const sp = mapPairs(item)
+    for (const [key, pair] of sp) {
+      if (!(USES_KEYS as readonly string[]).includes(key)) err(pair.key, `${label}: unknown key "${key}" next to "uses". Allowed: ${USES_KEYS.join(', ')}.`)
+    }
+    const json = item.toJSON() as Record<string, unknown>
+    const explicitName = typeof json.name === 'string' ? json.name.trim() : undefined
+    if (json.name !== undefined && (!explicitName || !NAME_RE.test(explicitName))) {
+      err(sp.get('name')!.value, `${label}: name must be 1-63 letters, digits, ".", "_" or "-", starting with a letter or digit.`)
+      return null
+    }
+    const loaded = loadTemplate(json.uses, json.with, 'stages', explicitName ? `Stage "${explicitName}"` : label, options)
+    if (!loaded.ok) { templateFailed = true; for (const message of loaded.errors) err(sp.get('uses')!.value, message); return null }
+    const prefix = explicitName ?? loaded.ref.split('@')[0]
+    if (nameNodes.has(prefix)) { err(sp.get('name')?.value ?? item, `Duplicate stage name "${prefix}" (give the "uses" stage a unique "name").`); return null }
+    nameNodes.set(prefix, sp.get('name')?.value ?? item)
+    const rename = (n: string) => `${prefix}-${n}`
+    const group: StageGroup = { group: true, name: prefix, node: item, stages: [] }
+    for (const s of loaded.spec.stages) {
+      const runnable = s.type === 'run' || s.type === 'test' || s.type === 'build'
+      const copy: PipelineStage = { ...s, name: rename(s.name) }
+      if (!NAME_RE.test(copy.name)) err(item, `${label}: expanded stage name "${copy.name.slice(0, 80)}" is too long; use a shorter "name".`)
+      if (s.dependsOn) copy.dependsOn = s.dependsOn.map(rename)
+      if (!copy.runsOn && loaded.spec.runsOn) copy.runsOn = [...loaded.spec.runsOn]
+      if (runnable && !copy.executor && loaded.spec.executor) copy.executor = loaded.spec.executor
+      group.stages.push(copy)
+    }
+    const needsPair = sp.get('needs')
+    if (needsPair) {
+      const raw = isSeq(needsPair.value) ? needsPair.value.items.map(scalarValue) : [scalarValue(needsPair.value)]
+      if (raw.some(v => typeof v !== 'string' || !v.trim())) err(needsPair.value, `${label}: "needs" must be a stage name or a list of stage names.`)
+      else {
+        group.needs = Array.from(new Set(raw.map(v => (v as string).trim())))
+        needsNodes.push({ stage: prefix, node: needsPair.value, deps: group.needs })
+      }
+    }
+    templateRefs.push(...loaded.refs)
+    warnings.push(...loaded.warnings)
+    return group
+  }
+
+  let base: PipelineSpec | undefined
+  if (extendsPair) {
+    const loaded = loadTemplate(scalarValue(extendsPair.value), withPair ? (withPair.value as { toJSON?: () => unknown } | null)?.toJSON?.() ?? scalarValue(withPair.value) : undefined,
+      'pipeline', 'extends', options)
+    if (!loaded.ok) { templateFailed = true; for (const message of loaded.errors) err(extendsPair.value, message) }
+    else {
+      base = loaded.spec
+      templateRefs.unshift(...loaded.refs)
+      warnings.push(...loaded.warnings)
+    }
+  }
+  // Stage-reference checks are meaningless when a template could not be loaded (its stages are unknown).
+  if (templateFailed) return { ok: false, errors: errors.sort((a, b) => (a.line ?? 0) - (b.line ?? 0)) }
+
+  const known = new Set(order.map(x => x.name))
+  if (base) for (const s of base.stages) known.add(s.name)
   for (const { stage, node, deps } of needsNodes) {
     for (const dep of deps) {
       if (dep === stage) err(node, `Stage "${stage}" cannot need itself.`)
-      else if (!names.has(dep)) err(node, `Stage "${stage}" needs unknown stage "${dep}".`)
+      else if (!known.has(dep)) err(node, `Stage "${stage}" needs unknown stage "${dep}".`)
     }
   }
-  const cycle = findCycle(stages)
-  if (cycle) err(nameNodes.get(cycle[0]), `Stage dependencies form a cycle: ${cycle.join(' -> ')}.`)
+  const grouped = order.some(x => 'group' in x)
+  let finalStages = grouped ? assembleStages(order) : stages
+  if (base) finalStages = mergeExtends(base.stages, finalStages)
+  if (grouped || base) {
+    const seen = new Set<string>()
+    for (const s of finalStages) {
+      if (seen.has(s.name)) err(nameNodes.get(s.name) ?? root, `Duplicate stage name "${s.name}" after expanding templates.`)
+      seen.add(s.name)
+    }
+  }
+  const cycle = findCycle(finalStages)
+  if (cycle) err(nameNodes.get(cycle[0]) ?? root, `Stage dependencies form a cycle: ${cycle.join(' -> ')}.`)
 
   if (errors.length) return { ok: false, errors: errors.sort((a, b) => (a.line ?? 0) - (b.line ?? 0)) }
-  return { ok: true, stages, ...(runsOn?.length ? { runsOn } : {}), ...(executor ? { executor } : {}) }
+  const finalRunsOn = runsOn?.length ? runsOn : base?.runsOn
+  const finalExecutor = executor ?? base?.executor
+  const refs = Array.from(new Set(templateRefs))
+  return {
+    ok: true, stages: finalStages,
+    ...(finalRunsOn?.length ? { runsOn: finalRunsOn } : {}),
+    ...(finalExecutor ? { executor: finalExecutor } : {}),
+    ...(refs.length ? { templates: refs } : {}),
+    ...(warnings.length ? { warnings: Array.from(new Set(warnings)) } : {}),
+  }
+}
+
+type UiTemplatedPipeline = { stages: PipelineStage[]; extends?: string; extendsWith?: Record<string, unknown>; runsOn?: string[]; executor?: StageExecutor }
+
+/** UI-defined pipeline that uses templates (a `uses` stage or pipeline-level `extends`). */
+export function pipelineUsesTemplates(pipeline: Partial<UiTemplatedPipeline>): boolean {
+  return !!pipeline.extends || (pipeline.stages ?? []).some(s => typeof s.uses === 'string' && s.uses.trim() !== '')
+}
+
+/**
+ * Expand a UI-defined pipeline that uses templates by converting it to the YAML document form and running
+ * the same parser as repository definitions, so all validation applies to the resolved stages.
+ */
+export function resolveUiPipeline(pipeline: UiTemplatedPipeline, options: SpecOptions): SpecResult {
+  const stages = (pipeline.stages ?? []).map(s => {
+    if (typeof s.uses === 'string' && s.uses.trim()) {
+      return { name: s.name, uses: s.uses.trim(), ...(s.with && Object.keys(s.with).length ? { with: s.with } : {}), ...(s.dependsOn ? { needs: s.dependsOn } : {}) }
+    }
+    const out: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(s)) {
+      if (value === undefined || value === null || value === '') continue
+      if (key === 'dependsOn') out.needs = value
+      else if ((STAGE_KEYS as readonly string[]).includes(key)) out[key] = value
+    }
+    return out
+  })
+  const doc: Record<string, unknown> = { version: 1 }
+  if (pipeline.extends) doc.extends = pipeline.extends
+  if (pipeline.extends && pipeline.extendsWith && Object.keys(pipeline.extendsWith).length) doc.with = pipeline.extendsWith
+  if (stages.length) doc.stages = stages
+  return parsePipelineYaml(stringifyYaml(doc), options)
+}
+
+/** Validate template fields on UI stages before saving (the template itself is resolved separately). */
+export function uiTemplateFieldProblems(stages: PipelineStage[], extendsRef?: unknown, extendsWith?: unknown): string[] {
+  const problems: string[] = []
+  const isInputs = (v: unknown) => v === undefined || (!!v && typeof v === 'object' && !Array.isArray(v)
+    && Object.values(v as object).every(x => ['string', 'number', 'boolean'].includes(typeof x)))
+  if (extendsRef !== undefined && extendsRef !== '' && typeof extendsRef !== 'string') problems.push('extends must be a template reference such as base@^1.')
+  if (!isInputs(extendsWith)) problems.push('extendsWith must map input names to strings, numbers or booleans.')
+  for (const s of stages) {
+    if (s.uses !== undefined && (typeof s.uses !== 'string' || !s.uses.trim())) problems.push(`Stage "${s.name}": uses must be a template reference such as node-build@^1.`)
+    if (!isInputs(s.with)) problems.push(`Stage "${s.name}": with must map input names to strings, numbers or booleans.`)
+  }
+  return problems
 }
 
 export function formatSpecErrors(errors: SpecError[], path = DEFAULT_DEFINITION_PATH): string {
@@ -287,8 +552,12 @@ export function formatSpecErrors(errors: SpecError[], path = DEFAULT_DEFINITION_
 
 type EngineFields = Pick<PipelineStage, 'artifacts' | 'cache' | 'reports' | 'runsOn' | 'executor' | 'dependsOn'>
 
-/** Validate engine fields on stages edited through the UI/API (YAML stages are checked by parsePipelineYaml). */
-export function stageEngineProblems(stages: PipelineStage[], pipelineExecutor?: StageExecutor): string[] {
+/**
+ * Validate engine fields on stages edited through the UI/API (YAML stages are checked by parsePipelineYaml).
+ * The pipeline executor no longer restricts anything (Kubernetes stages support artifacts/cache/reports); the
+ * parameter is kept for callers.
+ */
+export function stageEngineProblems(stages: PipelineStage[], _pipelineExecutor?: StageExecutor): string[] {
   const problems: string[] = []
   for (const s of stages as (PipelineStage & EngineFields)[]) {
     const label = `Stage "${s.name}"`
@@ -313,10 +582,6 @@ export function stageEngineProblems(stages: PipelineStage[], pipelineExecutor?: 
     }
     if (s.reports !== undefined && !(s.reports && (s.reports.junit === undefined || validWorkspaceGlob(s.reports.junit)))) {
       problems.push(`${label}: reports.junit must be a workspace-relative path or glob.`)
-    }
-    const effective = runnable ? s.executor ?? pipelineExecutor : undefined
-    if (effective === 'kubernetes' && (s.artifacts || s.cache || s.reports)) {
-      problems.push(`${label}: artifacts, cache and reports are not supported with the kubernetes executor yet.`)
     }
   }
   return problems

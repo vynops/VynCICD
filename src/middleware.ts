@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { jwtVerify } from 'jose'
 import { MissingSecretError, runnerTokenValid, sessionSecret } from '@/lib/server-secrets'
+import { haUnavailable } from '@/lib/ha-state'
 
 const PUBLIC_PATHS = ['/login', '/api/auth/login', '/api/auth/logout', '/api/auth/oidc']
 const RUNNER_API_PATHS = ['/api/runner', '/api/runs', '/api/webhooks', '/api/alerts/incoming', '/api/deployments', '/api/security']
@@ -15,6 +16,9 @@ function isRunnerPath(pathname: string): boolean {
 
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl
+  // HA standby/fenced instances refuse all traffic (including /api/health) so load balancers use the leader.
+  const standby = haUnavailable()
+  if (standby) return NextResponse.json(standby, { status: 503, headers: { 'Cache-Control': 'no-store', 'Retry-After': '5' } })
   if (pathname === '/api/health' && request.method === 'GET') return NextResponse.next()
   if (isPublic(pathname)) return NextResponse.next()
 
@@ -79,6 +83,8 @@ export async function middleware(request: NextRequest) {
 }
 
 export const config = {
+  // Node.js runtime: the middleware shares the server process (and its HA role) instead of the edge sandbox.
+  runtime: 'nodejs',
   matcher: [
     '/((?!_next/static|_next/image|favicon.ico|favicon-circle\\.png|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)',
   ],

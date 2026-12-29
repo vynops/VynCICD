@@ -4,7 +4,8 @@ import { loadPipelines, savePipelines, loadRepos, type Pipeline } from '@/lib/da
 import { recordAuditBestEffort } from '@/lib/audit-store'
 import { deployEnvironments, deployStageProblems, normalizeStages } from '@/lib/clusters'
 import { validateCron, withScheduleTrigger } from '@/lib/cron'
-import { DEFAULT_DEFINITION_PATH, pipelineEngineFields, stageEngineProblems, type PipelineEngineInput } from '@/lib/pipeline-spec'
+import { DEFAULT_DEFINITION_PATH, pipelineEngineFields, pipelineUsesTemplates, stageEngineProblems, type PipelineEngineInput } from '@/lib/pipeline-spec'
+import { expandUiPipeline } from '@/lib/template-store'
 import { stageGraphProblems } from '@/lib/stage-graph'
 import { loadTeams } from '@/lib/team-store'
 import { applyPipelineExtras, parsePipelineExtras } from '@/lib/pipeline-extras'
@@ -28,6 +29,7 @@ export async function POST(req: NextRequest) {
     stages?: Pipeline['stages']; environments?: Pipeline['environments']; executionMode?: Pipeline['executionMode']
     jenkinsJob?: string; jenkinsfilePath?: string; jenkinsParameters?: Record<string, string>
     argoCdApplication?: string; argoCdProject?: string; schedule?: string
+    extends?: string; extendsWith?: Pipeline['extendsWith']
   }
   try { body = await req.json() } catch {
     recordAuditBestEffort(auth.id, 'pipeline.create', 'failed', 'reason=invalid_json', req)
@@ -44,7 +46,7 @@ export async function POST(req: NextRequest) {
     recordAuditBestEffort(auth.id, 'pipeline.create', 'failed', 'reason=required_fields_missing', req)
     return NextResponse.json({ error: 'name, repoId, and branch are required' }, { status: 400 })
   }
-  if (executionMode === 'native' && !stages?.length && (body as PipelineEngineInput).definitionSource !== 'repo') {
+  if (executionMode === 'native' && !stages?.length && (body as PipelineEngineInput).definitionSource !== 'repo' && !body.extends) {
     recordAuditBestEffort(auth.id, 'pipeline.create', 'failed', 'reason=native_stage_required', req)
     return NextResponse.json({ error: 'native pipelines require at least one stage' }, { status: 400 })
   }
@@ -83,8 +85,17 @@ export async function POST(req: NextRequest) {
   }
   const fromRepo = isNative && engine.fields.definitionSource === 'repo'
   const cleanStages = isNative ? normalizeStages(stages) : []
+  const extendsRef = isNative && !fromRepo && typeof body.extends === 'string' && body.extends.trim() ? body.extends.trim() : undefined
+  const extendsWith = extendsRef && body.extendsWith && typeof body.extendsWith === 'object' ? body.extendsWith : undefined
+  const templated = isNative && !fromRepo && pipelineUsesTemplates({ stages: cleanStages, extends: extendsRef })
+  const expanded = templated
+    ? expandUiPipeline({ stages: cleanStages, extends: extendsRef, extendsWith, runsOn: engine.fields.runsOn, executor: engine.fields.executor })
+    : null
+  // Template-expanded stages are what will run, so deploy targets and environments come from them.
+  const resolvedStages = expanded?.ok ? expanded.stages : cleanStages
   const problems = isNative
-    ? [...stageGraphProblems(cleanStages), ...stageEngineProblems(cleanStages, engine.fields.executor), ...deployStageProblems(cleanStages)]
+    ? [...(expanded && !expanded.ok ? expanded.problems : []), ...stageGraphProblems(cleanStages),
+      ...stageEngineProblems(resolvedStages, engine.fields.executor), ...deployStageProblems(resolvedStages)]
     : []
   if (problems.length) {
     recordAuditBestEffort(auth.id, 'pipeline.create', 'denied', 'reason=invalid_deploy_target', req)
@@ -103,10 +114,11 @@ export async function POST(req: NextRequest) {
     triggerOn: withScheduleTrigger(validatedTriggers ?? triggerOn ?? ['push'], !!schedule),
     ...(schedule ? { schedule } : {}),
     stages: cleanStages,
-    environments: isNative ? deployEnvironments(cleanStages) : environments ?? [],
+    environments: isNative ? deployEnvironments(resolvedStages) : environments ?? [],
     enabled: true,
     createdAt: now,
     updatedAt: now,
+    ...(extendsRef ? { extends: extendsRef, ...(extendsWith ? { extendsWith } : {}) } : {}),
     ...(executionMode === 'jenkinsfile' ? { jenkinsJob, jenkinsfilePath: jenkinsfilePath || 'Jenkinsfile', jenkinsParameters: jenkinsParameters ?? {} } : {}),
     ...(executionMode === 'argocd' ? { argoCdApplication, argoCdProject: argoCdProject || '' } : {}),
     ...(fromRepo ? { definitionSource: 'repo' as const, definitionPath: engine.fields.definitionPath ?? DEFAULT_DEFINITION_PATH } : {}),

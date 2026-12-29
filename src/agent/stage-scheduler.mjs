@@ -44,11 +44,12 @@ export function readyStages(run, state, parked = new Set()) {
  * Earlier stages whose artifacts a stage needs but which ran in another runner session (e.g. before an
  * approval gate): all earlier stages for linear runs, transitive dependencies for DAG runs.
  */
-export function stagesToRestore(run, stageName, executedHere = new Set()) {
+export function stagesToRestore(run, stageName, executedHere = new Set(), { executedElsewhere = new Set() } = {}) {
   const idx = run.stages.findIndex(s => s.name === stageName)
   const candidates = isDagRun(run)
     ? Array.from(transitiveDeps(run, stageName))
     : run.stages.slice(0, Math.max(0, idx)).map(s => s.name)
   const status = new Map(run.stages.map(s => [s.name, s.status]))
-  return candidates.filter(name => !executedHere.has(name) && status.get(name) === 'success')
+  // executedElsewhere: stages that ran during this session but not in this workspace (Kubernetes pods).
+  return candidates.filter(name => !executedHere.has(name) && (status.get(name) === 'success' || executedElsewhere.has(name)))
 }

@@ -31,6 +31,14 @@ database:
   # for a brand-new install, or import existing data with pg-tool import first.
   allowEmpty: false
 
+# Active/passive high availability (requires database.enabled). Every app replica campaigns for a PostgreSQL
+# advisory lock; the holder hydrates and serves, the others stay standby (readiness 503) and take over when the
+# leader dies. Set app.replicas: 2 (or more). The data/artifacts volumes must be ReadWriteMany, or set
+# allowReadWriteOnce and pin all replicas to one node. See deploy/helm/README.md and ops/ha/README.md.
+ha:
+  enabled: false
+  allowReadWriteOnce: false
+
 # Optional single-instance PostgreSQL inside the release (for evaluation; prefer a managed database).
 # Requires database.enabled=true and a URL pointing at <release>-vyncicd-postgresql:5432.
 postgresql:
@@ -61,7 +69,8 @@ app:
     repository: ghcr.io/vynops/vyncicd
     tag: ""                   # defaults to .Chart.AppVersion
     pullPolicy: IfNotPresent
-  # Storage is single-writer: always exactly one replica, replaced with the Recreate strategy.
+  # Storage is single-writer: one replica unless ha.enabled (then one leader + standbys), replaced with Recreate.
+  replicas: 1
   port: 3050
   readOnlyRootFilesystem: true
   extraEnv: []

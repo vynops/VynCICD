@@ -137,6 +137,36 @@ function JenkinsConsole({ runId }: { runId: string }) {
   )
 }
 
+function CancelRunButton({ run, onCancelled }: { run: PipelineRun; onCancelled?: () => void }) {
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState('')
+  const { data: me } = useSWR<{ role: string }>('/api/auth/me', fetchJson)
+  if (!['pending', 'running', 'awaiting_approval'].includes(run.status) || !me || me.role === 'viewer') return null
+  async function cancel() {
+    if (!window.confirm('Cancel this run? Running build pods are deleted and remaining stages will not run.')) return
+    setBusy(true)
+    setMessage('')
+    try {
+      await fetchJson(`/api/runs/${encodeURIComponent(run.id)}/cancel`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+      })
+      onCancelled?.()
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : 'Cancel failed.')
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <span className="inline-flex items-center gap-2 ml-4 mb-4">
+      <button type="button" disabled={busy} onClick={cancel} className="text-xs px-2 py-1 rounded border border-red-700/60 text-red-300 hover:bg-red-900/30 disabled:opacity-50">
+        {busy ? 'Cancelling…' : 'Cancel run'}
+      </button>
+      {message && <span role="alert" className="text-xs text-red-400">{message}</span>}
+    </span>
+  )
+}
+
 function RunDetail({ run, onChanged }: { run: PipelineRun; onChanged?: () => void }) {
   const external = run.executionMode === 'jenkinsfile' || run.executionMode === 'argocd'
   const argoAppUrl = run.argoCdUrl && run.argoCdApplication?.trim()
@@ -149,6 +179,7 @@ function RunDetail({ run, onChanged }: { run: PipelineRun; onChanged?: () => voi
         View security findings for this run
       </Link>
       <Link href={`/pipelines?pipelineId=${encodeURIComponent(run.pipelineId)}`} className="inline-block text-xs text-emerald-400 hover:underline ml-4 mb-4">View pipeline</Link>
+      {!external && <CancelRunButton run={run} onCancelled={onChanged} />}
       <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-4">
         {[
           { label: 'Repository', value: run.repoFullName },
@@ -187,9 +218,10 @@ function RunDetail({ run, onChanged }: { run: PipelineRun; onChanged?: () => voi
         <div className="mb-4 p-3 rounded-lg bg-red-500/10 border border-red-500/20 text-xs text-red-400">{run.error}</div>
       )}
       <ApprovalPanel run={run} onDecided={onChanged} />
-      {(run.claimedBy || run.runsOn?.length || run.definitionSource === 'repo') && (
+      {(run.claimedBy || run.runsOn?.length || run.definitionSource === 'repo' || run.templates?.length) && (
         <div className="mb-4 text-[11px] text-slate-500 flex flex-wrap gap-x-4 gap-y-1">
           {run.definitionSource === 'repo' && <span>Definition: <span className="font-mono text-slate-300">{run.definitionPath ?? '.vyncicd.yml'}</span> from the repository</span>}
+          {run.templates?.length ? <span>Templates: <span className="font-mono text-slate-300">{run.templates.join(', ')}</span></span> : null}
           {run.runsOn?.length ? <span>Runs on: <span className="font-mono text-slate-300">{run.runsOn.join(', ')}</span></span> : null}
           {run.claimedBy && <span>Runner: <span className="font-mono text-slate-300">{run.claimedBy}</span></span>}
         </div>
