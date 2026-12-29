@@ -51,6 +51,8 @@ export function parseTrivyReport(report, scanType) {
   return { vulnerabilities, secretFindings, secretsFound: secretFindings.length }
 }
 
+const TRIVY_CACHE_VOLUME = process.env.RUNNER_TRIVY_CACHE_VOLUME || 'vyncicd-trivy-cache'
+
 export async function executeSecurityScans({
   run, stage, workDir, settings, env, timeoutMs, runCommand, reportScan, onLines,
 }) {
@@ -61,6 +63,10 @@ export async function executeSecurityScans({
   let exitCode = 0
   let durationMs = 0
   let completed = 0
+  let blockedFindings = 0
+  let scannerError = false
+  const trivy = ['-v', `${TRIVY_CACHE_VOLUME}:/root/.cache/trivy`, 'aquasec/trivy:latest']
+  const trivyFlags = ['--cache-dir', '/root/.cache/trivy', '--no-progress', '--skip-version-check']
   const image = (stage.image ?? env.IMAGE).replace(/\$\{([^}]+)\}/g, (match, key) => env[key] ?? match)
 
   for (const scanType of ['container', 'secret']) {
@@ -78,7 +84,7 @@ export async function executeSecurityScans({
     try {
       const args = ['run', '--rm', '-v', `${workDir}:/workspace`]
       if (scanType === 'container') args.push('-v', '/var/run/docker.sock:/var/run/docker.sock')
-      args.push('aquasec/trivy:latest', scanType === 'container' ? 'image' : 'fs',
+      args.push(...trivy, scanType === 'container' ? 'image' : 'fs', ...trivyFlags,
         '--scanners', scanType === 'container' ? 'vuln' : 'secret',
         '--exit-code', '0', '--format', 'json', '--output', `/workspace/${filename}`,
         scanType === 'container' ? image : '/workspace')
@@ -97,6 +103,10 @@ export async function executeSecurityScans({
         || parsed.secretsFound > 0
       )
       failed = violatesPolicy
+      if (violatesPolicy) {
+        blockedFindings += parsed.vulnerabilities.filter(item => item.severity === 'critical' || item.severity === 'high').length
+          + parsed.secretsFound
+      }
       scan = {
         ...base, ...parsed, scanType, image: scanType === 'container' ? image : undefined,
         status: violatesPolicy ? 'failed' : parsed.vulnerabilities.length || parsed.secretsFound ? 'warning' : 'passed',
@@ -106,6 +116,7 @@ export async function executeSecurityScans({
       onLines([`[trivy] ${scanType}: ${parsed.vulnerabilities.length} vulnerabilities, ${parsed.secretsFound} secrets; ${scan.status}`])
     } catch (error) {
       failed = true
+      scannerError = true
       onLines([`[trivy] ${scanType} scan failed: ${error.message}`])
       scan = {
         ...base, scanType, image: scanType === 'container' ? image : undefined, status: 'error',
@@ -125,7 +136,7 @@ export async function executeSecurityScans({
     try {
       const result = await runCommand('docker', [
         'run', '--rm', '-v', '/var/run/docker.sock:/var/run/docker.sock', '-v', `${workDir}:/workspace`,
-        'aquasec/trivy:latest', 'image', '--format', 'cyclonedx', '--output', `/workspace/${filename}`, image,
+        ...trivy, 'image', ...trivyFlags, '--format', 'cyclonedx', '--output', `/workspace/${filename}`, image,
       ], { cwd: workDir, env }, onLines, timeoutMs)
       durationMs += result.durationMs
       generated = result.exitCode === 0 && existsSync(path.join(workDir, filename))
@@ -140,5 +151,10 @@ export async function executeSecurityScans({
       error: generated ? undefined : 'SBOM generation failed. Check the pipeline stage logs.',
     })
   }
-  return { exitCode, durationMs, skipped: completed === 0 && exitCode === 0 }
+  // A policy block is deterministic for the same image, so the runner must not retry it.
+  const policyBlocked = exitCode !== 0 && !scannerError && blockedFindings > 0
+  return {
+    exitCode, durationMs, skipped: completed === 0 && exitCode === 0, policyBlocked,
+    ...(policyBlocked ? { error: `Security scan blocked the build: ${blockedFindings} critical/high finding${blockedFindings === 1 ? '' : 's'} (see Security page)` } : {}),
+  }
 }

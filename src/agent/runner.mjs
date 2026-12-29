@@ -283,6 +283,7 @@ async function executeStage(run, stage, workDir, settings, session = newSession(
   let exitCode = 0
   let durationMs = 0
   let skipped = false
+  let scanBlock = null
   let deploymentReport
   const timeoutMs = Math.max(1000, Number(stage.timeoutMinutes ?? settings.defaultTimeoutMinutes) * 60000)
   let stageSecrets = {}
@@ -369,6 +370,7 @@ async function executeStage(run, stage, workDir, settings, session = newSession(
       exitCode = result.exitCode
       durationMs = result.durationMs
       skipped = result.skipped
+      if (result.policyBlocked) scanBlock = result.error
 
     } else if (type === 'deploy') {
       const resolveTarget = environment => apiFetch(`/api/runner/deploy-target?environment=${encodeURIComponent(environment)}`)
@@ -458,6 +460,7 @@ async function executeStage(run, stage, workDir, settings, session = newSession(
   }
 
   console.log(`[runner] stage=${name} status=${status} exitCode=${exitCode} duration=${durationMs}ms`)
+  if (status === 'failed' && scanBlock) return { status, exitCode, policyDenied: true, error: scanBlock }
   return { status, exitCode }
 }
 
