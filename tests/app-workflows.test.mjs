@@ -62,6 +62,7 @@ function fixture() {
       ? NextResponse.json({ error: 'Forbidden' }, { status: 403 }) : { id: 'synthetic-admin', role: state.role } },
     '@/lib/data-store': {
       loadRuns: () => state.runs, loadDeployments: () => state.deployments, loadScans: () => [],
+      loadEnvironments: () => state.environments ?? [],
       addDeployment: value => {
         const deployment = { ...value, id: `deployment-${state.deployments.length + 1}` }
         state.deployments.push(deployment)
@@ -121,6 +122,31 @@ test('analytics drilldowns retain pipeline identity and exclude unfinished runs 
   assert.equal(empty.sampleCounts.successfulRuns, 0)
   assert.equal(empty.sampleCounts.completedRuns, 0)
   assert.equal(empty.mttrMinutes, null)
+})
+
+test('deployment DORA uses production deployments, promotion origin lead time, rollbacks and restore time', () => {
+  const { computeDeploymentDora } = loader()(path.join('src', 'lib', 'dora.ts'))
+  const now = Date.parse('2026-03-31T00:00:00Z')
+  const at = h => new Date(Date.parse('2026-03-20T00:00:00Z') + h * 3600000).toISOString()
+  const runs = [{ id: 'r1', startedAt: at(0) }, { id: 'r2', startedAt: at(10) }, { id: 'r3', startedAt: at(20) }]
+  const environments = [{ name: 'staging', type: 'staging' }, { name: 'prod', type: 'production' }]
+  const deployments = [
+    { id: 'd-stg', runId: 'r1', environment: 'staging', status: 'healthy', deployedAt: at(1), finishedAt: at(1) },
+    { id: 'd1', runId: 'r-promo', environment: 'prod', status: 'healthy', deployedAt: at(4), finishedAt: at(4), promotedFrom: 'd-stg', origin: 'promotion' },
+    { id: 'd2', runId: 'r2', environment: 'prod', status: 'failed', deployedAt: at(12), finishedAt: at(12) },
+    { id: 'd3', runId: 'rb', environment: 'prod', status: 'healthy', deployedAt: at(12.5), finishedAt: at(13), origin: 'rollback' },
+    { id: 'd4', runId: 'r3', environment: 'prod', status: 'healthy', deployedAt: at(22), finishedAt: at(22) },
+    { id: 'old', runId: 'r1', environment: 'prod', status: 'failed', deployedAt: '2025-01-01T00:00:00Z' },
+  ]
+  const dora = computeDeploymentDora({ deployments, runs, environments, now })
+  assert.equal(dora.scope, 'production')
+  assert.equal(dora.deployments, 3)
+  assert.equal(dora.frequencyPerWeek, 0.7)
+  assert.equal(dora.leadTimeHours, 3)
+  assert.equal(dora.changeFailureRate, 33.3)
+  assert.equal(dora.restoreMinutes, 60)
+  const none = computeDeploymentDora({ deployments: [], runs: [], environments: [], now })
+  assert.deepEqual([none.scope, none.leadTimeHours, none.changeFailureRate, none.restoreMinutes], ['all', null, null, null])
 })
 
 test('settings save round-trips preserve configured credentials and never return their values', async () => {

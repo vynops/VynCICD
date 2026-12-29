@@ -42,6 +42,30 @@ export default function AnalyticsPage() {
         <button onClick={() => mutate()} className="ml-auto hover:text-white">Refresh analytics</button>
       </div>
       <p className="text-xs text-slate-500">Deployment frequency counts tracked deployment records. Build duration is a lead-time proxy, not commit-to-production time; run failure rate is a change-failure proxy, not production change failures. MTTR uses resolved incidents.</p>
+      {d.deployment && (
+        <div className="bg-[#0d1117] border border-slate-800/60 rounded-xl p-4">
+          <div className="flex flex-wrap items-center gap-2 mb-3">
+            <span className="text-sm font-semibold text-white">Deployment DORA</span>
+            <span className="text-[10px] text-slate-500">
+              {d.deployment.scope === 'production' ? `Production: ${d.deployment.environments.join(', ')}` : 'All environments (no environment is marked production)'} · last 30 days · rollbacks are remediation, not changes
+            </span>
+          </div>
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            {[
+              { label: 'Deployment frequency', value: `${d.deployment.frequencyPerWeek}/wk`, note: `${d.deployment.deployments} change deployments` },
+              { label: 'Lead time (run start → deployed)', value: d.deployment.leadTimeHours != null ? `${d.deployment.leadTimeHours}h` : '—', note: `median of ${d.deployment.samples.leadTime}` },
+              { label: 'Change failure rate', value: d.deployment.changeFailureRate != null ? `${d.deployment.changeFailureRate}%` : '—', note: `${d.deployment.samples.failures} of ${d.deployment.samples.completed} failed or rolled back` },
+              { label: 'Time to restore', value: d.deployment.restoreMinutes != null ? `${d.deployment.restoreMinutes} min` : '—', note: `${d.deployment.samples.restored} restored failures` },
+            ].map(m => (
+              <Link key={m.label} href={`/deployments?from=${encodeURIComponent(d.from)}`} className="rounded-lg border border-slate-800/60 p-3 hover:border-slate-500">
+                <div className="text-xs text-slate-500 mb-1">{m.label}</div>
+                <div className="text-xl font-black text-white">{m.value}</div>
+                <div className="text-[10px] text-slate-600">{m.note}</div>
+              </Link>
+            ))}
+          </div>
+        </div>
+      )}
       {/* DORA metric cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         {[

@@ -1,4 +1,5 @@
 import { fetchJson } from '@/lib/fetch-json'
+import type { DeploymentDora } from '@/lib/dora'
 
 export interface DoraSummary {
   deployFrequency: number
@@ -8,6 +9,7 @@ export interface DoraSummary {
   targets: { deploymentFrequency: number; leadTimeHours: number; mttrMinutes: number; changeFailureRate: number }
   sampleCounts: { successfulRuns: number; completedRuns: number; deployments: number }
   from: string
+  deployment?: DeploymentDora
 }
 
 export interface DoraData extends DoraSummary {

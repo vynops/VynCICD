@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireRole } from '@/lib/auth'
-import { loadRuns, loadDeployments } from '@/lib/data-store'
+import { loadRuns, loadDeployments, loadEnvironments } from '@/lib/data-store'
+import { computeDeploymentDora } from '@/lib/dora'
 import { loadIncidents } from '@/lib/oncall-store'
 import { getSettings } from '@/lib/settings-store'
 
@@ -106,5 +107,6 @@ export async function GET(req: NextRequest) {
     dailyRuns: Object.entries(dailyRuns).map(([date, v]) => ({ date, ...v })),
     buildTimeTrend: Object.entries(buildTimeTrend).map(([date, v]) => ({ date, avgMs: v.count > 0 ? Math.round(v.total / v.count) : 0 })),
     topFailingPipelines,
+    deployment: computeDeploymentDora({ deployments, runs, environments: loadEnvironments(), now }),
   })
 }
