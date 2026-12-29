@@ -1,4 +1,5 @@
 import type { DeployDefinition, DeployStageFields, DeployTool, PipelineStage, StageRun } from '@/lib/data-store'
+import { normalizeStrategyFields, pickStrategyFields, strategyProblems } from '@/lib/deploy-strategy'
 
 export const DEPLOY_TOOLS: DeployTool[] = ['kubectl', 'helm', 'kustomize']
 
@@ -67,6 +68,7 @@ export function deployDefinitionProblems(stage: DeployStageFields): string[] {
     const p = repoPathProblem(stage.overlay, 'Kustomize overlay')
     if (p) problems.push(p)
   }
+  problems.push(...strategyProblems(stage))
   return problems
 }
 
@@ -98,7 +100,7 @@ export function normalizeDeployFields<T extends DeployStageFields>(stage: T): T 
   } else if (deployTool !== undefined && deployTool !== 'kubectl') {
     out.deployTool = deployTool
   }
-  return out
+  return normalizeStrategyFields(out)
 }
 
 /** The deploy fields of a stage, for copying a pipeline stage into a run. */
@@ -113,6 +115,7 @@ export function pickDeployFields(stage: DeployStageFields): DeployStageFields {
   if (stage.set && Object.keys(stage.set).length) out.set = { ...stage.set }
   if (stage.helmTimeout) out.helmTimeout = stage.helmTimeout
   if (stage.overlay) out.overlay = stage.overlay
+  Object.assign(out, pickStrategyFields(stage))
   return out
 }
 

@@ -53,6 +53,60 @@ export interface DeployStageFields {
   set?: Record<string, string>      // helm: --set key=value (values support ${VAR} substitution)
   helmTimeout?: string              // helm: --timeout, e.g. 5m
   overlay?: string                  // kustomize: overlay directory in the repo, e.g. k8s/overlays/{{env}}
+  strategy?: DeployStrategy         // default rolling; blue-green/canary need deployTool kubectl
+  blueGreen?: BlueGreenSpec
+  canary?: CanarySpec
+  analysis?: AnalysisSpec           // checks after rollout / before traffic switch / after each canary step
+}
+
+// ─── Progressive delivery ─────────────────────────────────────────────────────
+export type DeployStrategy = 'rolling' | 'blue-green' | 'canary'
+/** Durations accept seconds as a number or strings like "90s", "5m", "1h". */
+export type DurationValue = number | string
+export interface BlueGreenSpec {
+  deployment?: string               // Deployment in the manifest (default: the only one)
+  service?: string                  // Service whose selector is switched (default: the one selecting the Deployment's pods)
+  scaleDownDelay?: DurationValue    // keep the previous color this long (watching the new one) before scaling it to 0; default 60s
+}
+export interface CanaryStep { weight: number; pause?: DurationValue }
+export interface CanarySpec {
+  deployment?: string
+  service?: string
+  steps: CanaryStep[]
+  ingress?: string                  // NGINX ingress name: route by canary-weight annotation instead of replica ratio
+}
+export type AnalysisComparison = '<' | '<=' | '>' | '>=' | '=='
+export interface AnalysisSpec {
+  readinessTimeout?: DurationValue  // wait for rollout/pod readiness, default 5m
+  maxRestarts?: number              // total container restarts tolerated in the analysed pods, default 1
+  http?: { url: string; expectedStatus?: number; probes?: number; interval?: DurationValue; minSuccessRate?: number }
+  prometheus?: { url: string; query: string; comparison: AnalysisComparison; threshold: number; allowNoData?: boolean }
+}
+export interface AnalysisCheckResult {
+  phase: string                     // e.g. "rollout", "pre-switch", "step 1 (20%)", "bake"
+  check: 'readiness' | 'restarts' | 'http' | 'prometheus'
+  ok: boolean
+  detail: string
+  at: string
+}
+export interface ProgressiveStepRecord {
+  index: number
+  weight: number
+  effectiveWeight?: number          // weight actually achieved by the replica ratio
+  canaryReplicas?: number
+  stableReplicas?: number
+  status: 'passed' | 'failed'
+  at: string
+}
+export interface ProgressiveRecord {
+  strategy: DeployStrategy
+  outcome: 'promoted' | 'rolled_back' | 'rollback_failed' | 'failed'   // failed: stopped without anything to roll back to
+  reason?: string
+  color?: string                    // blue-green: color now serving (or attempted)
+  previousColor?: string
+  totalSteps?: number
+  steps?: ProgressiveStepRecord[]
+  analysis: AnalysisCheckResult[]
 }
 
 export interface PipelineStage extends DeployStageFields {
@@ -310,6 +364,8 @@ export interface Deployment {
   origin?: 'deploy' | 'promotion' | 'rollback'
   promotedFrom?: string                 // source deployment id (promotion)
   rollbackOf?: string                   // deployment id this rollback replaced
+  strategy?: DeployStrategy
+  progressive?: ProgressiveRecord       // step progress, analysis results and outcome of a progressive/analysed deploy
   _demo?: boolean
 }
 

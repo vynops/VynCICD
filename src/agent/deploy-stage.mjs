@@ -2,6 +2,10 @@ import { writeFileSync, existsSync, readFileSync, realpathSync, statSync } from 
 import { execFile } from 'node:child_process'
 import path from 'node:path'
 import YAML from 'yaml'
+import {
+  STRATEGIES, ProgressiveError, analyseRolling, createProgressiveContext, deployBlueGreen, deployCanary,
+  manifestImages, manifestObjects, manifestWorkloads, restoreSnapshots, snapshotWorkloads,
+} from './progressive-deploy.mjs'
 
 /**
  * Deploy stages: the stage's environment selects the cluster (resolved by the server at run time).
@@ -256,10 +260,15 @@ async function deployHelm({ stage, target, workDir, deployEnv, timeoutMs, runCom
     manifest: manifest.code === 0 ? manifest.stdout : '',
     source: `${source}${stage.chartVersion ? `@${stage.chartVersion}` : ''} release=${release}`,
     namespace,
+    // Restores the previous release revision when post-deploy analysis fails.
+    rollbackArgs: [
+      'rollback', release, '--wait', '--timeout', timeout, '--kubeconfig', kubeconfigPath,
+      ...(target.context ? ['--kube-context', target.context] : []), ...(namespace ? ['--namespace', namespace] : []),
+    ],
   }
 }
 
-async function deployKustomize({ stage, target, workDir, deployEnv, timeoutMs, runCommand, onLines, exec, kubeArgs, pinnedRefs }) {
+async function deployKustomize({ stage, target, workDir, deployEnv, timeoutMs, runCommand, onLines, exec, kubeArgs, pinnedRefs, beforeApply }) {
   const rel = substituteEnv(stage.overlay ?? '', target.environment).trim()
   const overlay = workspacePath(workDir, rel, 'kustomize overlay')
   if (!existsSync(overlay) || !statSync(overlay).isDirectory()) throw new DeployError(`kustomize overlay "${rel}" was not found in the repository`)
@@ -268,6 +277,10 @@ async function deployKustomize({ stage, target, workDir, deployEnv, timeoutMs, r
   }
   onLines([`[kustomize] environment=${target.environment} cluster=${target.cluster} overlay=${rel}`])
   if (!pinnedRefs.some(digestOf)) {
+    if (beforeApply) {
+      const preview = await exec('kubectl', ['kustomize', overlay], { env: deployEnv, cwd: workDir })
+      if (preview.code === 0) await beforeApply(preview.stdout)
+    }
     const result = await runCommand('kubectl', [...kubeArgs, 'apply', '-k', overlay], { cwd: workDir, env: deployEnv }, onLines, timeoutMs)
     if (result.exitCode !== 0) return result
     const rendered = await exec('kubectl', ['kustomize', overlay], { env: deployEnv, cwd: workDir })
@@ -280,11 +293,12 @@ async function deployKustomize({ stage, target, workDir, deployEnv, timeoutMs, r
   const file = path.join(workDir, `.vyncicd-${String(stage.name).replace(/[^A-Za-z0-9_.-]/g, '_')}-kustomize.yaml`)
   writeFileSync(file, manifest, 'utf8')
   onLines([`[kustomize] pinned images: ${pinnedRefs.join(', ')}`])
+  if (beforeApply) await beforeApply(manifest)
   const result = await runCommand('kubectl', [...kubeArgs, 'apply', '-f', file], { cwd: workDir, env: deployEnv }, onLines, timeoutMs)
   return { ...result, manifest, source: rel }
 }
 
-export async function executeDeployStage({ run, stage, workDir, env, timeoutMs, runCommand, onLines, resolveTarget, resolveTemplate, exec = defaultExec }) {
+export async function executeDeployStage({ run, stage, workDir, env, timeoutMs, runCommand, onLines, resolveTarget, resolveTemplate, exec = defaultExec, sleep, fetchImpl }) {
   const environment = stage.environment ?? run.environment ?? ''
   let target
   try {
@@ -318,12 +332,30 @@ export async function executeDeployStage({ run, stage, workDir, env, timeoutMs, 
   }
   const kubeArgs = ['--kubeconfig', target.kubeconfigPath, ...(target.context ? ['--context', target.context] : [])]
 
+  const strategy = stage.strategy ?? 'rolling'
+  if (!STRATEGIES.includes(strategy)) {
+    onLines([`[deploy] unknown deploy strategy "${strategy}"`])
+    return { exitCode: 1, durationMs: 0 }
+  }
+  if (strategy !== 'rolling' && tool !== 'kubectl') {
+    onLines([`[deploy] strategy "${strategy}" is only supported for kubectl manifest deploys; use "rolling" with analysis for ${tool}`])
+    return { exitCode: 1, durationMs: 0 }
+  }
+  const progressiveCtx = createProgressiveContext({
+    stage, environment: target.environment, kubeArgs, exec, runCommand, onLines, env: deployEnv, workDir, timeoutMs,
+    resolveTemplate, sleep, fetchImpl,
+  })
+  const analysed = strategy === 'rolling' && stage.analysis && typeof stage.analysis === 'object' && Object.keys(stage.analysis).length > 0
+  let snapshots = []
+  const snapshot = async manifestText => { snapshots = await snapshotWorkloads(progressiveCtx, manifestWorkloads(manifestText)) }
+  const startedAt = Date.now()
+
   let outcome
   try {
     if (tool === 'helm') {
       outcome = await deployHelm({ stage, target, workDir, deployEnv, timeoutMs, runCommand, onLines, exec, resolveTemplate })
     } else if (tool === 'kustomize') {
-      outcome = await deployKustomize({ stage, target, workDir, deployEnv, timeoutMs, runCommand, onLines, exec, kubeArgs, pinnedRefs })
+      outcome = await deployKustomize({ stage, target, workDir, deployEnv, timeoutMs, runCommand, onLines, exec, kubeArgs, pinnedRefs, beforeApply: analysed ? snapshot : undefined })
     } else {
       const rawManifest = stage.manifest ?? stage.run
       if (!rawManifest) {
@@ -333,23 +365,52 @@ export async function executeDeployStage({ run, stage, workDir, env, timeoutMs, 
       const manifestPath = path.join(workDir, `${stage.name}.yaml`)
       const manifest = pinImages(resolveTemplate(rawManifest, deployEnv), pinnedRefs)
       writeFileSync(manifestPath, manifest, 'utf8')
-      onLines([`[kubectl] environment=${target.environment} cluster=${target.cluster} (namespace from manifest)`])
-      const result = await runCommand('kubectl', [...kubeArgs, 'apply', '-f', manifestPath], { cwd: workDir, env: deployEnv }, onLines, timeoutMs)
-      outcome = { ...result, manifest, source: `manifest:${stage.name}` }
+      if (strategy !== 'rolling') {
+        onLines([`[kubectl] ${strategy} deploy environment=${target.environment} cluster=${target.cluster} (namespace from manifest)`])
+        const objects = manifestObjects(manifest)
+        const res = strategy === 'blue-green' ? await deployBlueGreen(progressiveCtx, objects) : await deployCanary(progressiveCtx, objects)
+        outcome = { exitCode: res.ok ? 0 : 1, durationMs: Date.now() - startedAt, manifest: res.manifest, source: `manifest:${stage.name}`, progressive: res.record }
+      } else {
+        if (analysed) await snapshot(manifest)
+        onLines([`[kubectl] environment=${target.environment} cluster=${target.cluster} (namespace from manifest)`])
+        const result = await runCommand('kubectl', [...kubeArgs, 'apply', '-f', manifestPath], { cwd: workDir, env: deployEnv }, onLines, timeoutMs)
+        outcome = { ...result, manifest, source: `manifest:${stage.name}` }
+      }
     }
   } catch (err) {
-    if (!(err instanceof DeployError)) throw err
+    if (!(err instanceof DeployError) && !(err instanceof ProgressiveError)) throw err
     onLines([`[${tool}] ${err.message}`])
+    if (strategy !== 'rolling' && progressiveCtx.applied > 0) {
+      progressiveCtx.record.outcome = 'failed'
+      progressiveCtx.record.reason = err.message.slice(0, 300)
+      return { exitCode: 1, durationMs: Date.now() - startedAt, deployment: failedReport(tool, `manifest:${stage.name}`, undefined, '', progressiveCtx.record) }
+    }
     return { exitCode: 1, durationMs: 0 }
   }
-  if (outcome.exitCode !== 0) return { exitCode: outcome.exitCode, durationMs: outcome.durationMs }
+  if (outcome.exitCode !== 0 && !outcome.progressive) return { exitCode: outcome.exitCode, durationMs: outcome.durationMs }
+
+  if (analysed) {
+    onLines([`[analysis] rolling deploy: analysing the rollout`])
+    const rollback = tool === 'helm'
+      ? async () => (await runCommand('helm', outcome.rollbackArgs, { cwd: workDir, env: deployEnv }, onLines, timeoutMs)).exitCode === 0
+      : () => restoreSnapshots(progressiveCtx, snapshots)
+    const verdict = await analyseRolling(progressiveCtx, outcome.manifest, outcome.namespace || undefined, rollback)
+    outcome = { ...outcome, exitCode: verdict.ok ? 0 : 1, progressive: verdict.record }
+  }
+  if (outcome.exitCode !== 0) {
+    return {
+      exitCode: outcome.exitCode,
+      durationMs: Date.now() - startedAt,
+      deployment: failedReport(tool, outcome.source, outcome.namespace, outcome.manifest, outcome.progressive),
+    }
+  }
 
   let resolved = { images: [], imageDigests: [] }
   try {
     resolved = await resolveDeployedImages({
       manifest: outcome.manifest, kubeArgs, defaultNamespace: outcome.namespace || undefined, exec, env: deployEnv, onLines,
-      // helm --wait already waited for the rollout
-      waitSeconds: tool === 'helm' ? 0 : Math.max(10, Math.min(120, Math.floor(timeoutMs / 2000))),
+      // helm --wait and the progressive strategies already waited for the rollout
+      waitSeconds: tool === 'helm' || outcome.progressive ? 0 : Math.max(10, Math.min(120, Math.floor(timeoutMs / 2000))),
     })
   } catch (err) {
     onLines([`[deploy] could not resolve deployed images: ${err.message}`])
@@ -363,13 +424,28 @@ export async function executeDeployStage({ run, stage, workDir, env, timeoutMs, 
 
   return {
     exitCode: 0,
-    durationMs: outcome.durationMs,
+    durationMs: outcome.progressive ? Date.now() - startedAt : outcome.durationMs,
     deployment: {
       tool,
       source: outcome.source,
       ...(outcome.namespace ? { namespace: outcome.namespace } : {}),
       images: resolved.images,
       imageDigests: resolved.imageDigests,
+      ...(outcome.progressive ? { strategy, progressive: outcome.progressive } : {}),
     },
+  }
+}
+
+/** Report of a deploy that reached the cluster but failed analysis, so the attempt and its rollback are recorded. */
+function failedReport(tool, source, namespace, manifest, progressive) {
+  if (!progressive) return undefined
+  return {
+    tool,
+    source,
+    ...(namespace ? { namespace } : {}),
+    images: manifestImages(manifest),
+    imageDigests: [],
+    strategy: progressive.strategy,
+    progressive,
   }
 }

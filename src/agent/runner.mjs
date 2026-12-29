@@ -392,7 +392,7 @@ async function executeStage(run, stage, workDir, settings, session = newSession(
     finishedAt,
     durationMs,
     exitCode,
-    ...(deploymentReport && status === 'success' ? { deployment: deploymentReport } : {}),
+    ...(deploymentReport && (status === 'success' || (status === 'failed' && deploymentReport.progressive)) ? { deployment: deploymentReport } : {}),
   })
 
   console.log(`[runner] stage=${name} status=${status} exitCode=${exitCode} duration=${durationMs}ms`)

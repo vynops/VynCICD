@@ -661,6 +661,96 @@ Clusters in use by an environment, and environments in use by a pipeline,
 cannot be deleted (or renamed). Argo CD and Jenkins pipelines are unaffected:
 their target comes from the Argo CD Application or the Jenkinsfile.
 
+### Deploy strategies: rolling, blue-green and canary
+
+Deploy stages take a `strategy` (also selectable in the pipeline form):
+
+| Strategy | Behaviour | Tools |
+|---|---|---|
+| `rolling` (default) | `kubectl apply` / `helm upgrade` / `kubectl apply -k` as before. With an `analysis` block the rollout is analysed and automatically rolled back on failure (previous live spec re-applied for kubectl/kustomize, `helm rollback --wait` for Helm). | kubectl, helm, kustomize |
+| `blue-green` | The manifest's Deployment `app` runs as `app-blue` / `app-green` (label `vyncicd.io/color`). The idle color is deployed next to the live one, reachable through `<service>-preview`, and analysed. Only then is the Service selector switched to it. The previous color keeps running for `blueGreen.scaleDownDelay` (default 60s) while the new color is watched: a failure switches the selector back, otherwise the previous color is scaled to 0. Failed pre-switch analysis never touches traffic; the new color is scaled to 0. | kubectl only |
+| `canary` | An `app-canary` Deployment runs next to the untouched stable Deployment behind the same Service selector. Each step scales the canary so it gets `weight`% of the pods, waits `pause` while re-checking pod health, then runs the analysis. After the last step the stable Deployment receives the new spec and the canary is removed. Any failure removes the canary and leaves stable untouched. | kubectl only |
+
+Blue-green and canary for Helm and Kustomize are rejected by validation: the
+chart or overlay owns the object names and selectors, so VynCICD cannot
+safely run a second copy next to it. Use `rolling` with `analysis` there.
+
+```yaml
+stages:
+  - name: deploy-prod
+    type: deploy
+    environment: prod
+    timeoutMinutes: 30          # must cover all pauses and the scale-down delay
+    manifest: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: { name: web, namespace: web }
+      spec:
+        replicas: 4
+        selector: { matchLabels: { app: web } }
+        template:
+          metadata: { labels: { app: web } }
+          spec: { containers: [{ name: web, image: "${K8S_IMAGE}" }] }
+      ---
+      apiVersion: v1
+      kind: Service
+      metadata: { name: web, namespace: web }
+      spec: { selector: { app: web }, ports: [{ port: 80, targetPort: 8080 }] }
+    strategy: canary            # or blue-green / rolling
+    canary:
+      steps:
+        - { weight: 20, pause: 60s }
+        - { weight: 50, pause: 2m }
+      # ingress: web            # optional NGINX ingress: exact weights via canary-weight
+      # service: web            # required with ingress
+    # blueGreen: { scaleDownDelay: 5m, service: web, deployment: web }
+    analysis:
+      maxRestarts: 0            # default 1; CrashLoopBackOff/ImagePullBackOff always fail
+      readinessTimeout: 5m
+      http:
+        url: "http://web-preview.web.svc/healthz"   # blue-green: the preview Service
+        expectedStatus: 200
+        probes: 10
+        interval: 2s
+        minSuccessRate: 95
+      prometheus:
+        url: "http://prometheus.monitoring:9090"
+        query: 'sum(rate(http_requests_total{namespace="web",code=~"5.."}[2m])) / sum(rate(http_requests_total{namespace="web"}[2m]))'
+        comparison: "<"         # < <= > >= ==
+        threshold: 0.05
+        allowNoData: false
+```
+
+Notes:
+
+- **Canary precision depends on the replica count.** Without an ingress the
+  split is the pod ratio `canary / (stable + canary)`: with 4 stable replicas
+  a 20% step adds 1 canary pod (20%), with 1 stable replica every step is 50%.
+  The achieved share is shown per step. With `canary.ingress`, a
+  `<ingress>-canary` Ingress with `nginx.ingress.kubernetes.io/canary-weight`
+  routes the exact percentage to a `<service>-canary` Service.
+- **Analysis** always checks rollout/pod readiness and container restarts;
+  the HTTP and Prometheus checks are optional. URLs and queries may use
+  `${VAR}` pipeline variables, `{{env}}`, and `${VYNCICD_ANALYSIS_PHASE}`,
+  `${VYNCICD_ANALYSIS_TARGET}` (Deployment analysed), `${VYNCICD_ANALYSIS_NAMESPACE}`.
+  Every result is logged as `[analysis] <phase> · <check>: PASS|FAIL` and kept
+  on the deployment record.
+- The manifest must contain one Deployment with `spec.selector.matchLabels`
+  (or name it with `blueGreen.deployment` / `canary.deployment`). Blue-green
+  also needs a Service selecting its pods. Other objects (ConfigMaps, ...) are
+  applied before the new version starts, so they are not versioned per color.
+- Switching an existing plain Deployment to blue-green: the old `app`
+  Deployment is treated as the previous version (scaled to 0 on success).
+  During that first rollout the old Service selector already matches the new
+  pods, so traffic is shared until the switch.
+- The **Deployments** page shows the strategy, canary step progress and every
+  analysis result. Deploys that reached the cluster and were automatically
+  rolled back are recorded as `rolled_back` (or `failed` when nothing could be
+  restored) and count as change failures in the DORA metrics.
+- Manual promote/abort pauses are not supported: approvals gate the start of
+  a stage only. Use a `pause` long enough to observe the canary and a separate
+  approval-gated stage for human decisions.
+
 ### Triggers, ownership and notifications
 
 The pipeline editor's **Triggers** section controls which webhook

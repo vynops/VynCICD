@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { runnerTokenValid } from '@/lib/server-secrets'
 import { loadRuns, updateRun, savePipelines, loadPipelines, addDeployment, updateDeployment, loadEnvironments, type PipelineRunStatus } from '@/lib/data-store'
-import { deploymentFields, parseDeployReport } from '@/lib/deploy-record'
+import { deploymentFields, failedDeploymentStatus, parseDeployReport } from '@/lib/deploy-record'
 import { approvalReason, deriveRunStatus, gateSatisfied, pendingApproval, stageApprovers, stageUpdateProblem } from '@/lib/approvals'
 import { isDagStages } from '@/lib/stage-graph'
 import { createIncident, loadIncidents } from '@/lib/oncall-store'
@@ -293,6 +293,31 @@ export async function POST(
         })
         recordAuditBestEffort('runner', 'deployment.rollback.complete', 'succeeded',
           `deployment=${replaced};restored=${run.promotion?.sourceDeploymentId};run=${id};new_deployment=${deployment.id}`, req)
+      }
+    } catch { /* non-fatal */ }
+  }
+
+  // A progressive deploy that reached the cluster but failed analysis is recorded too, as a failure/rollback (DORA).
+  if (body.status === 'failed' && completedStage.type === 'deploy' && completedStage.environment) {
+    try {
+      const report = parseDeployReport(body.deployment)
+      if (report?.progressive) {
+        const deployment = addDeployment({
+          runId: id,
+          pipelineName: run.pipelineName,
+          repoFullName: run.repoFullName,
+          environment: completedStage.environment,
+          version: run.commit.slice(0, 7),
+          commit: run.commitSha ?? run.checkoutSha ?? run.commit,
+          author: run.author,
+          deployedAt: now,
+          finishedAt: body.finishedAt ?? now,
+          ...(body.durationMs !== undefined && { durationMs: body.durationMs }),
+          ...deploymentFields(run, completedStage, report),
+          ...failedDeploymentStatus(report.progressive),
+        })
+        recordAuditBestEffort('runner', 'deployment.progressive', 'failed',
+          `deployment=${deployment.id};run=${id};environment=${completedStage.environment};strategy=${report.progressive.strategy};outcome=${report.progressive.outcome}`, req)
       }
     } catch { /* non-fatal */ }
   }
