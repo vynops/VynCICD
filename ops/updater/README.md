@@ -49,7 +49,35 @@ openssl pkey -pubin -in publisher-public.pem -outform DER | sha256sum
 ```
 
 Clients verify that public-key fingerprint through the separate trusted channel
-before configuring the key. Key rotation requires manual operator maintenance.
+before configuring the key. Key rotation requires manual operator maintenance
+(see **Key rotation** below).
+
+### Key rotation
+
+Releases up to and including `v1.12.2` were signed with the original key, which is
+lost. From `v1.12.29` releases are signed with a new key; its SPKI SHA-256
+fingerprint is
+`2dc48a800ad67ab22777e8e601c0e855b762cfb60df715a9409aa48cfbd5ce6c`. Confirm it
+with the publisher through a separate channel, not from this file alone.
+
+Changing `publicKeyFile` on its own breaks an existing client: the enrolled
+baseline in `<stateDir>/state.json` is re-verified with the configured key
+before every install, and `enroll-baseline` refuses to replace a baseline. Each
+client that trusted the old key must re-enrol once:
+
+1. Make sure no install or manual recovery is pending, and stop the worker.
+2. Bring the install to a release that is signed with the new key, normally
+   by deploying that release's exact commit manually (for example `v1.12.29`).
+   Releases signed only with the old key can no longer be verified.
+3. Download that release's `vyncicd-release.json` and check the new public key's
+   fingerprint: `openssl pkey -pubin -in publisher-public.pem -outform DER | sha256sum`.
+4. Back up `<stateDir>/state.json`, then replace the file at `publicKeyFile`
+   with the new `publisher-public.pem` (same owner and mode as before).
+5. Remove the `baseline` property from `state.json` (keep the rest), then run
+   `node <updater>/worker.mjs enroll-baseline /trusted/vyncicd-release.json`.
+   It fails unless the installed files match the signed release exactly.
+6. Start the worker again. Restore the `state.json` backup and the old key if
+   any step fails.
 
 For an offline/manual publisher:
 
