@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { runnerTokenValid } from '@/lib/server-secrets'
 import { loadRuns, updateRun, savePipelines, loadPipelines, addDeployment, loadEnvironments, type PipelineRunStatus } from '@/lib/data-store'
-import { approvalReason, gateSatisfied, pendingApproval, stageApprovers, stageUpdateProblem } from '@/lib/approvals'
+import { approvalReason, deriveRunStatus, gateSatisfied, pendingApproval, stageApprovers, stageUpdateProblem } from '@/lib/approvals'
+import { isDagStages } from '@/lib/stage-graph'
 import { createIncident, loadIncidents } from '@/lib/oncall-store'
 import { getSettings } from '@/lib/settings-store'
 import { notifyBuildFailed, notifyBuildSucceeded, notifyDeployFailed, notifyIncidentOpened } from '@/lib/notifier'
@@ -80,7 +81,7 @@ export async function POST(
   const problem = stageUpdateProblem(run, stageIdx, body.status, environments)
   if (problem) {
     recordAuditBestEffort('runner', 'pipeline.run.stage', 'denied', `run=${id};stage=${body.stage};status=${body.status};reason=${problem}`, req)
-    const code = run.status === 'awaiting_approval' ? 'approval_required' : problem
+    const code = run.status === 'awaiting_approval' && !isDagStages(run.stages) ? 'approval_required' : problem
     return NextResponse.json({ error: `Stage update rejected: ${problem.replace(/_/g, ' ')}.`, code }, { status: 409 })
   }
 
@@ -93,11 +94,11 @@ export async function POST(
           status: 'pending',
           approval: pendingApproval(reason, stageApprovers(target, environments)),
         }
-        updateRun(id, { stages: run.stages, status: 'awaiting_approval' })
+        updateRun(id, { stages: run.stages, status: isDagStages(run.stages) ? deriveRunStatus(run) : 'awaiting_approval' })
         recordAuditBestEffort('runner', 'pipeline.run.approval_requested', 'pending',
           `pipeline=${run.pipelineId};run=${id};stage=${body.stage};environment=${target.environment ?? 'none'}`, req)
       } else {
-        updateRun(id, { status: 'awaiting_approval' })
+        updateRun(id, { status: isDagStages(run.stages) ? deriveRunStatus(run) : 'awaiting_approval' })
       }
       return NextResponse.json({ error: reason, code: 'approval_required' }, { status: 409 })
     }
@@ -113,13 +114,7 @@ export async function POST(
   }
 
   // Derive overall run status from stages
-  const statuses = run.stages.map(s => s.status)
-  let runStatus: PipelineRunStatus = run.status
-  if (statuses.every(s => s === 'pending')) runStatus = 'pending'
-  else if (statuses.some(s => s === 'running')) runStatus = 'running'
-  else if (statuses.some(s => s === 'failed')) runStatus = 'failed'
-  else if (statuses.every(s => s === 'success' || s === 'skipped')) runStatus = 'success'
-  else if (statuses.some(s => s === 'running' || s === 'pending')) runStatus = 'running'
+  const runStatus: PipelineRunStatus = deriveRunStatus(run)
 
   const now = new Date().toISOString()
   const isTerminal = runStatus === 'success' || runStatus === 'failed' || runStatus === 'cancelled'

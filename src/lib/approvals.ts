@@ -1,4 +1,5 @@
 import type { Environment, PipelineRun, StageApproval, StageRun } from '@/lib/data-store'
+import { isDagStages, transitiveDependencyIndices } from '@/lib/stage-graph'
 
 interface Approver { email: string; role: 'admin' | 'editor' | 'viewer' }
 
@@ -45,9 +46,53 @@ export function gateSatisfied(stage: StageRun, trigger: PipelineRun['trigger'], 
   return stage.approval?.status === 'approved' || approvalReason(stage, trigger, envs) === null
 }
 
-/** Every stage before `idx` finished cleanly and passed its gate, so stage `idx` may start. */
+/** Every stage before `idx` finished cleanly and passed its gate, so stage `idx` may start.
+ *  On DAG runs (stages carry `dependsOn`) this applies to the stage's transitive dependencies instead. */
 export function earlierStagesClear(run: PipelineRun, idx: number, envs: Environment[]): boolean {
+  if (isDagStages(run.stages)) {
+    return transitiveDependencyIndices(run.stages, idx).every(i => {
+      const s = run.stages[i]
+      return !!s && (s.status === 'success' || s.status === 'skipped') && gateSatisfied(s, run.trigger, envs)
+    })
+  }
   return run.stages.slice(0, idx).every(s => (s.status === 'success' || s.status === 'skipped') && gateSatisfied(s, run.trigger, envs))
+}
+
+/** DAG rules: independent branches keep running while another branch waits for approval; a stage
+ *  may only start once all of its transitive dependencies are done and gate-satisfied. */
+function dagStageUpdateProblem(run: PipelineRun, idx: number, status: StageRun['status'], envs: Environment[]): string | null {
+  const stage = run.stages[idx]
+  const anyFailed = run.stages.some(s => s.status === 'failed')
+  if (run.status === 'cancelled' || run.status === 'success') return 'run_not_active'
+  if (run.status === 'failed' && !(status === 'skipped' && anyFailed) && !(status === 'pending' && stage.status === 'failed')) {
+    return 'run_not_active'
+  }
+  if (status === 'running') return earlierStagesClear(run, idx, envs) ? null : 'earlier_stages_incomplete'
+  if (status === 'pending') return stage.status === 'failed' || stage.status === 'running' ? null : 'invalid_transition'
+  if (status === 'skipped') return stage.status === 'running' || anyFailed ? null : 'invalid_transition'
+  return stage.status === 'running' ? null : 'stage_not_running'
+}
+
+/** Run status derived from stage statuses after a stage update. Linear runs keep the original rules. */
+export function deriveRunStatus(run: PipelineRun): PipelineRun['status'] {
+  const statuses = run.stages.map(s => s.status)
+  if (isDagStages(run.stages)) {
+    if (statuses.every(s => s === 'pending')) return run.stages.some(s => s.approval?.status === 'pending') ? 'awaiting_approval' : 'pending'
+    const running = statuses.includes('running')
+    if (statuses.includes('failed') && !running) return 'failed'
+    if (statuses.includes('cancelled') && !running) return 'cancelled'
+    if (run.stages.some(s => s.status === 'pending' && s.approval?.status === 'pending')) return 'awaiting_approval'
+    if (running) return 'running'
+    if (statuses.every(s => s === 'success' || s === 'skipped')) return 'success'
+    return 'running'
+  }
+  let runStatus: PipelineRun['status'] = run.status
+  if (statuses.every(s => s === 'pending')) runStatus = 'pending'
+  else if (statuses.some(s => s === 'running')) runStatus = 'running'
+  else if (statuses.some(s => s === 'failed')) runStatus = 'failed'
+  else if (statuses.every(s => s === 'success' || s === 'skipped')) runStatus = 'success'
+  else if (statuses.some(s => s === 'running' || s === 'pending')) runStatus = 'running'
+  return runStatus
 }
 
 /**
@@ -56,6 +101,7 @@ export function earlierStagesClear(run: PipelineRun, idx: number, envs: Environm
  * finishes a running stage (allowFailure/scan skip) or marks stages after a failure.
  */
 export function stageUpdateProblem(run: PipelineRun, idx: number, status: StageRun['status'], envs: Environment[]): string | null {
+  if (isDagStages(run.stages)) return dagStageUpdateProblem(run, idx, status, envs)
   const stage = run.stages[idx]
   const earlierFailed = run.stages.slice(0, idx).some(s => s.status === 'failed')
   if (run.status === 'awaiting_approval' || run.status === 'cancelled' || run.status === 'success') return 'run_not_active'

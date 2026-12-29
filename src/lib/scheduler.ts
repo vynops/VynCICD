@@ -52,7 +52,7 @@ export async function runSchedulerTick(now = new Date()): Promise<string[]> {
       recordAuditBestEffort('scheduler', 'pipeline.run.trigger', 'skipped', `${detail};reason=previous_scheduled_run_active`)
       continue
     }
-    if ((pipeline.executionMode ?? 'native') === 'native') {
+    if ((pipeline.executionMode ?? 'native') === 'native' && pipeline.definitionSource !== 'repo') {
       const problems = deployStageProblems(pipeline.stages, envs)
       if (problems.length) {
         recordAuditBestEffort('scheduler', 'pipeline.run.trigger', 'denied', `${detail};reason=invalid_deploy_target`)

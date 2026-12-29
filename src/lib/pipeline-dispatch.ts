@@ -1,39 +1,105 @@
-import { addRun, updateRun, type Pipeline, type PipelineRun, type StageRun } from '@/lib/data-store'
+import { addRun, loadEnvironments, updateRun, type Pipeline, type PipelineRun, type PipelineStage, type StageRun } from '@/lib/data-store'
 import type { AppSettings } from '@/lib/settings-store'
 import { triggerJenkinsJob } from '@/lib/jenkins'
 import { syncArgoApplication } from '@/lib/argocd'
+import { isDagStages, stageGraphProblems } from '@/lib/stage-graph'
+import { resolvePipelineDefinition, type ResolvedDefinition } from '@/lib/pipeline-source'
+import { deployStageProblems } from '@/lib/clusters'
 
 export type RunContext = Pick<PipelineRun,
   'repoFullName' | 'branch' | 'commit' | 'commitSha' | 'commitMessage' | 'author' | 'authorEmail' | 'trigger' | 'cloneUrl' | 'provider'>
 
+export interface StartOptions {
+  /** Repository definition already resolved by the caller (e.g. to check protected environments first). */
+  definition?: ResolvedDefinition
+}
+
+const RUNNABLE = new Set<PipelineStage['type']>(['run', 'test', 'build'])
+
+/** Fetch the repository definition for a run at the exact commit when known, else at the branch head. */
+export function resolveRunDefinition(pipeline: Pipeline, context: Pick<RunContext, 'repoFullName' | 'branch' | 'commitSha'>, settings: AppSettings) {
+  return resolvePipelineDefinition(pipeline, {
+    repoFullName: context.repoFullName,
+    ref: context.commitSha || context.branch,
+    environments: loadEnvironments().map(e => e.name),
+  }, settings)
+}
+
 /** Create a run for the pipeline and hand it to its execution engine.
  *  Native runs stay pending for the runner; Jenkins and Argo CD runs are dispatched here. */
-export async function startPipelineRun(pipeline: Pipeline, context: RunContext, settings: AppSettings): Promise<PipelineRun> {
+export async function startPipelineRun(pipeline: Pipeline, context: RunContext, settings: AppSettings, options: StartOptions = {}): Promise<PipelineRun> {
   const mode = pipeline.executionMode ?? 'native'
-  const stages: StageRun[] = pipeline.stages.map(s => ({
-    name: s.name,
-    type: s.type,
-    run: s.run,
-    image: s.image,
-    manifest: s.manifest,
-    environment: s.environment,
-    clusterName: s.clusterName,
-    timeoutMinutes: s.timeoutMinutes ?? settings.defaultTimeoutMinutes,
-    retryCount: s.retryCount ?? settings.defaultRetryCount,
-    allowFailure: s.allowFailure,
-    status: 'pending',
-    logs: [],
-    retries: 0,
-  }))
+  const fromRepo = mode === 'native' && pipeline.definitionSource === 'repo'
+  let source: PipelineStage[] = pipeline.stages
+  let executor = pipeline.executor
+  let definitionError: string | undefined
+  let definitionRunsOn: string[] = []
+  let definitionSha: string | undefined
 
+  if (fromRepo) {
+    const definition = options.definition ?? await resolveRunDefinition(pipeline, context, settings)
+    if (!definition.ok) definitionError = definition.error
+    else {
+      source = definition.stages
+      executor = definition.executor ?? executor
+      definitionRunsOn = definition.runsOn ?? []
+      definitionSha = definition.sha
+    }
+  }
+  if (mode === 'native' && !definitionError) {
+    const problems = stageGraphProblems(source)
+    if (problems.length) definitionError = `Invalid stage graph: ${problems.join(' ')}`
+    else if (fromRepo) {
+      const deploy = deployStageProblems(source, loadEnvironments())
+      if (deploy.length) definitionError = `Pipeline file ${pipeline.definitionPath || '.vyncicd.yml'}: ${deploy.join(' ')}`
+    }
+  }
+
+  const dag = mode === 'native' && isDagStages(source)
+  const stages: StageRun[] = definitionError ? [] : source.map(s => {
+    const stageExecutor = RUNNABLE.has(s.type) ? s.executor ?? executor : undefined
+    return {
+      name: s.name,
+      type: s.type,
+      run: s.run,
+      image: s.image,
+      manifest: s.manifest,
+      environment: s.environment,
+      clusterName: s.clusterName,
+      timeoutMinutes: s.timeoutMinutes ?? settings.defaultTimeoutMinutes,
+      retryCount: s.retryCount ?? settings.defaultRetryCount,
+      allowFailure: s.allowFailure,
+      status: 'pending',
+      logs: [],
+      retries: 0,
+      ...(dag ? { dependsOn: [...(s.dependsOn ?? [])] } : {}),
+      ...(s.artifacts ? { artifacts: s.artifacts } : {}),
+      ...(s.cache ? { cache: s.cache } : {}),
+      ...(s.reports ? { reports: s.reports } : {}),
+      ...(stageExecutor === 'kubernetes' ? { executor: 'kubernetes' as const } : {}),
+    }
+  })
+
+  const runsOn = Array.from(new Set([
+    ...(pipeline.runsOn ?? []),
+    ...definitionRunsOn,
+    ...source.flatMap(s => s.runsOn ?? []),
+    ...(stages.some(s => s.executor === 'kubernetes') ? ['kubernetes'] : []),
+  ])).sort()
+
+  const now = new Date().toISOString()
   const run = addRun({
     pipelineId: pipeline.id,
     pipelineName: pipeline.name,
     ...context,
-    status: 'pending',
+    status: definitionError ? 'failed' : 'pending',
     stages,
-    startedAt: new Date().toISOString(),
+    startedAt: now,
     executionMode: mode,
+    ...(fromRepo ? { definitionSource: 'repo' as const, definitionPath: pipeline.definitionPath || '.vyncicd.yml' } : {}),
+    ...(definitionSha && !context.commitSha ? { checkoutSha: definitionSha } : {}),
+    ...(mode === 'native' && runsOn.length ? { runsOn } : {}),
+    ...(definitionError ? { error: definitionError, finishedAt: now, durationMs: 0 } : {}),
     ...(mode === 'argocd' ? { argoCdApplication: pipeline.argoCdApplication, argoCdUrl: settings.argoCdUrl } : {}),
   })
 

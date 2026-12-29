@@ -5,6 +5,8 @@ import { recordAuditBestEffort } from '@/lib/audit-store'
 import { deployEnvironments, deployStageProblems, normalizeStages } from '@/lib/clusters'
 import { deleteScopeSecrets } from '@/lib/vault-store'
 import { validateCron, withScheduleTrigger } from '@/lib/cron'
+import { DEFAULT_DEFINITION_PATH, pipelineEngineFields, stageEngineProblems, type PipelineEngineInput } from '@/lib/pipeline-spec'
+import { stageGraphProblems } from '@/lib/stage-graph'
 
 export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const auth = await requireRole(req, 'editor')
@@ -29,6 +31,16 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     return NextResponse.json({ error: 'Not found' }, { status: 404 })
   }
   const merged: Pipeline = { ...pipelines[idx], ...body }
+  const engine = pipelineEngineFields(body as PipelineEngineInput)
+  if (!engine.ok) {
+    recordAuditBestEffort(auth.id, 'pipeline.update', 'failed', `pipeline=${id};reason=invalid_engine_fields`, req)
+    return NextResponse.json({ error: engine.error }, { status: 400 })
+  }
+  if (body.definitionSource !== undefined) merged.definitionSource = engine.fields.definitionSource === 'repo' ? 'repo' : undefined
+  if (body.definitionPath !== undefined) merged.definitionPath = engine.fields.definitionPath
+  if (body.runsOn !== undefined) merged.runsOn = engine.fields.runsOn?.length ? engine.fields.runsOn : undefined
+  if (body.executor !== undefined) merged.executor = engine.fields.executor
+  if (merged.definitionSource === 'repo' && !merged.definitionPath) merged.definitionPath = DEFAULT_DEFINITION_PATH
   if (body.schedule !== undefined) {
     const schedule = typeof body.schedule === 'string' ? body.schedule.trim() : ''
     const scheduleError = schedule ? validateCron(schedule) : null
@@ -42,7 +54,7 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
   if ((merged.executionMode ?? 'native') === 'native' && body.stages !== undefined) {
     merged.stages = normalizeStages(body.stages)
     merged.environments = deployEnvironments(merged.stages)
-    const problems = deployStageProblems(merged.stages)
+    const problems = [...stageGraphProblems(merged.stages), ...stageEngineProblems(merged.stages, merged.executor), ...deployStageProblems(merged.stages)]
     if (problems.length) {
       recordAuditBestEffort(auth.id, 'pipeline.update', 'denied', `pipeline=${id};reason=invalid_deploy_target`, req)
       return NextResponse.json({ error: problems.join(' '), problems }, { status: 400 })

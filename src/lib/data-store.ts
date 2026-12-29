@@ -51,6 +51,24 @@ export interface PipelineStage {
   clusterName?: string    // legacy per-stage override; ignored — deploy targets resolve through the environment
   condition?: string
   parallel?: boolean
+  artifacts?: StageArtifactSpec
+  cache?: StageCacheSpec
+  reports?: StageReportSpec
+  runsOn?: string[]       // runner labels this stage needs; folded into the run's runsOn
+  executor?: StageExecutor
+}
+
+export type StageExecutor = 'shell' | 'kubernetes'
+export interface StageArtifactSpec { paths: string[]; expireDays?: number }
+export interface StageCacheSpec { key: string; paths: string[] }
+export interface StageReportSpec { junit?: string }
+
+export interface TestReportSummary {
+  tests: number
+  passed: number
+  failed: number
+  skipped: number
+  failures: { suite?: string; name: string; message?: string }[]
 }
 
 export interface Pipeline {
@@ -75,6 +93,10 @@ export interface Pipeline {
   jenkinsParameters?: Record<string, string>
   argoCdApplication?: string
   argoCdProject?: string
+  definitionSource?: 'ui' | 'repo'   // native only: 'repo' reads stages from definitionPath at run creation
+  definitionPath?: string            // default .vyncicd.yml
+  runsOn?: string[]                  // runner labels required for every run of this pipeline
+  executor?: StageExecutor           // default executor for stages that do not set one
   _demo?: boolean
 }
 
@@ -108,6 +130,14 @@ export interface StageRun {
   logs: string[]
   retries: number
   approval?: StageApproval
+  timeoutMinutes?: number
+  retryCount?: number
+  dependsOn?: string[]    // present only on DAG runs; linear runs keep the implicit chain
+  artifacts?: StageArtifactSpec
+  cache?: StageCacheSpec
+  reports?: StageReportSpec
+  executor?: StageExecutor
+  testReport?: TestReportSummary
 }
 
 export interface PipelineRun {
@@ -141,6 +171,11 @@ export interface PipelineRun {
   argoCdHealthStatus?: string
   argoCdUrl?: string
   aiTriage?: string
+  definitionSource?: 'ui' | 'repo'
+  definitionPath?: string
+  runsOn?: string[]         // labels a runner must advertise to claim this run
+  claimedBy?: string        // runner id that last claimed the run
+  claimedAt?: string
   _demo?: boolean
 }
 

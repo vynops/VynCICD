@@ -1,0 +1,394 @@
+import { isMap, isScalar, isSeq, LineCounter, parseDocument, type Pair, type YAMLMap } from 'yaml'
+import type { PipelineStage, StageExecutor } from '@/lib/data-store'
+import { findCycle } from '@/lib/stage-graph'
+
+// Pipeline-as-code: parse and validate a repository pipeline file (default .vyncicd.yml) into stages.
+// Pure (no fs/network) so the server, the validate API and tests share one implementation.
+
+export const DEFAULT_DEFINITION_PATH = '.vyncicd.yml'
+export const MAX_DEFINITION_BYTES = 256 * 1024
+export const STAGE_TYPES: PipelineStage['type'][] = ['run', 'test', 'build', 'scan', 'deploy', 'notify', 'manual']
+export const EXECUTORS: StageExecutor[] = ['shell', 'kubernetes']
+const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/
+export const LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/
+
+const TOP_KEYS = ['version', 'runsOn', 'executor', 'stages'] as const
+const STAGE_KEYS = ['name', 'type', 'run', 'image', 'manifest', 'environment', 'allowFailure', 'timeoutMinutes',
+  'retryCount', 'needs', 'artifacts', 'cache', 'reports', 'runsOn', 'executor'] as const
+
+export interface SpecError { line?: number; message: string }
+
+export interface PipelineSpec {
+  stages: PipelineStage[]
+  runsOn?: string[]
+  executor?: StageExecutor
+}
+
+export type SpecResult = ({ ok: true } & PipelineSpec) | { ok: false; errors: SpecError[] }
+
+export interface SpecOptions {
+  /** Known environment names; when given, deploy stages must target one of them. */
+  environments?: string[]
+}
+
+/** True for a safe repository-relative file path (no traversal, no absolute paths, no option-like names). */
+export function validDefinitionPath(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 200
+    && /^[A-Za-z0-9._/-]+$/.test(value) && !value.startsWith('/') && !value.startsWith('-')
+    && !value.split('/').some(seg => seg === '..' || seg === '')
+}
+
+/** Workspace-relative path or glob used by artifacts, cache and reports. */
+export function validWorkspaceGlob(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0 && value.length <= 300
+    && !value.startsWith('/') && !value.startsWith('-') && !/^[A-Za-z]:/.test(value)
+    && !value.includes('\\') && !value.includes('\0') && !value.split('/').includes('..')
+}
+
+/** Normalise a runsOn value (string or list) into a sorted, de-duplicated label list, or null when invalid. */
+export function normalizeLabels(value: unknown): string[] | null {
+  const list = typeof value === 'string' ? value.split(',') : Array.isArray(value) ? value : null
+  if (!list) return null
+  const labels = list.map(v => (typeof v === 'string' ? v.trim() : '')).filter(Boolean)
+  if (list.some(v => typeof v !== 'string') || labels.some(l => !LABEL_RE.test(l))) return null
+  return Array.from(new Set(labels)).sort()
+}
+
+export function parsePipelineYaml(text: string, options: SpecOptions = {}): SpecResult {
+  if (typeof text !== 'string' || !text.trim()) return { ok: false, errors: [{ message: 'Pipeline file is empty.' }] }
+  if (new TextEncoder().encode(text).length > MAX_DEFINITION_BYTES) {
+    return { ok: false, errors: [{ message: `Pipeline file is larger than ${MAX_DEFINITION_BYTES / 1024} KB.` }] }
+  }
+  const lineCounter = new LineCounter()
+  const doc = parseDocument(text, { lineCounter, uniqueKeys: true, prettyErrors: false })
+  const errors: SpecError[] = []
+  const lineOf = (node: unknown): number | undefined => {
+    const range = (node as { range?: [number, number, number] } | null | undefined)?.range
+    return range ? lineCounter.linePos(range[0]).line : undefined
+  }
+  const err = (node: unknown, message: string) => errors.push({ line: lineOf(node), message })
+
+  for (const e of doc.errors) errors.push({ line: e.linePos?.[0]?.line, message: `YAML syntax: ${e.message.split('\n')[0]}` })
+  if (errors.length) return { ok: false, errors }
+
+  const root = doc.contents
+  if (!isMap(root)) return { ok: false, errors: [{ line: lineOf(root), message: 'Pipeline file must be a mapping with a "stages" list.' }] }
+
+  const pairs = mapPairs(root)
+  for (const [key, pair] of pairs) {
+    if (!(TOP_KEYS as readonly string[]).includes(key)) err(pair.key, `Unknown top-level key "${key}". Allowed: ${TOP_KEYS.join(', ')}.`)
+  }
+  const version = pairs.get('version')
+  if (version && !(isScalar(version.value) && (version.value.value === 1 || version.value.value === '1'))) err(version.value, 'version must be 1.')
+
+  let runsOn: string[] | undefined
+  const runsOnPair = pairs.get('runsOn')
+  if (runsOnPair) {
+    const labels = normalizeLabels(isSeq(runsOnPair.value) ? runsOnPair.value.toJSON() : scalarValue(runsOnPair.value))
+    if (!labels) err(runsOnPair.value, 'runsOn must be a label or a list of labels (letters, digits, ".", "_" or "-").')
+    else runsOn = labels
+  }
+  let executor: StageExecutor | undefined
+  const executorPair = pairs.get('executor')
+  if (executorPair) {
+    const value = scalarValue(executorPair.value)
+    if (!EXECUTORS.includes(value as StageExecutor)) err(executorPair.value, `executor must be one of: ${EXECUTORS.join(', ')}.`)
+    else executor = value as StageExecutor
+  }
+
+  const stagesPair = pairs.get('stages')
+  if (!stagesPair) return { ok: false, errors: [...errors, { line: lineOf(root), message: 'Missing required "stages" list.' }] }
+  if (!isSeq(stagesPair.value) || stagesPair.value.items.length === 0) {
+    err(stagesPair.value ?? stagesPair.key, '"stages" must be a non-empty list.')
+    return { ok: false, errors }
+  }
+
+  const stages: PipelineStage[] = []
+  const nameNodes = new Map<string, unknown>()
+  const needsNodes: { stage: string; node: unknown; deps: string[] }[] = []
+  const environments = options.environments
+
+  stagesPair.value.items.forEach((item, index) => {
+    const label = `Stage ${index + 1}`
+    if (!isMap(item)) { err(item, `${label} must be a mapping.`); return }
+    const sp = mapPairs(item)
+    for (const [key, pair] of sp) {
+      if (!(STAGE_KEYS as readonly string[]).includes(key)) err(pair.key, `${label}: unknown key "${key}". Allowed: ${STAGE_KEYS.join(', ')}.`)
+    }
+    const str = (key: string): string | undefined => {
+      const pair = sp.get(key)
+      if (!pair) return undefined
+      const value = scalarValue(pair.value)
+      if (typeof value !== 'string' || !value.trim()) { err(pair.value ?? pair.key, `${label}: "${key}" must be a non-empty string.`); return undefined }
+      return value
+    }
+    const int = (key: string, min: number, max: number): number | undefined => {
+      const pair = sp.get(key)
+      if (!pair) return undefined
+      const value = scalarValue(pair.value)
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+        err(pair.value ?? pair.key, `${label}: "${key}" must be a whole number from ${min} to ${max}.`)
+        return undefined
+      }
+      return value
+    }
+
+    const name = str('name')
+    if (!sp.get('name')) err(item, `${label}: "name" is required.`)
+    const stageLabel = name ? `Stage "${name}"` : label
+    if (name && !NAME_RE.test(name)) err(sp.get('name')!.value, `${stageLabel}: name must be 1-63 letters, digits, ".", "_" or "-", starting with a letter or digit.`)
+    if (name && nameNodes.has(name)) err(sp.get('name')!.value, `Duplicate stage name "${name}" (first defined on line ${lineOf(nameNodes.get(name)) ?? '?'}).`)
+    if (name && !nameNodes.has(name)) nameNodes.set(name, sp.get('name')!.value)
+
+    const typeValue = sp.get('type') ? scalarValue(sp.get('type')!.value) : 'run'
+    if (!STAGE_TYPES.includes(typeValue as PipelineStage['type'])) {
+      err(sp.get('type')!.value, `${stageLabel}: type must be one of: ${STAGE_TYPES.join(', ')}.`)
+    }
+    const type = (STAGE_TYPES.includes(typeValue as PipelineStage['type']) ? typeValue : 'run') as PipelineStage['type']
+
+    const stage: PipelineStage = { name: name ?? `stage-${index + 1}`, type }
+    const run = str('run'); if (run) stage.run = run
+    const image = str('image'); if (image) stage.image = image
+    const manifest = str('manifest'); if (manifest) stage.manifest = manifest
+    const environment = str('environment'); if (environment) stage.environment = environment.trim()
+
+    const allowFailure = sp.get('allowFailure')
+    if (allowFailure) {
+      const value = scalarValue(allowFailure.value)
+      if (typeof value !== 'boolean') err(allowFailure.value, `${stageLabel}: "allowFailure" must be true or false.`)
+      else stage.allowFailure = value
+    }
+    const timeout = int('timeoutMinutes', 1, 1440); if (timeout !== undefined) stage.timeoutMinutes = timeout
+    const retries = int('retryCount', 0, 10); if (retries !== undefined) stage.retryCount = retries
+
+    const needsPair = sp.get('needs')
+    if (needsPair) {
+      const raw = isSeq(needsPair.value) ? needsPair.value.items.map(scalarValue) : [scalarValue(needsPair.value)]
+      if (raw.some(v => typeof v !== 'string' || !v.trim())) err(needsPair.value, `${stageLabel}: "needs" must be a stage name or a list of stage names.`)
+      else {
+        const deps = Array.from(new Set(raw.map(v => (v as string).trim())))
+        stage.dependsOn = deps
+        needsNodes.push({ stage: stage.name, node: needsPair.value, deps })
+      }
+    }
+
+    const runsOnStage = sp.get('runsOn')
+    if (runsOnStage) {
+      const labels = normalizeLabels(isSeq(runsOnStage.value) ? runsOnStage.value.toJSON() : scalarValue(runsOnStage.value))
+      if (!labels) err(runsOnStage.value, `${stageLabel}: runsOn must be a label or a list of labels.`)
+      else stage.runsOn = labels
+    }
+    const executorStage = sp.get('executor')
+    if (executorStage) {
+      const value = scalarValue(executorStage.value)
+      if (!EXECUTORS.includes(value as StageExecutor)) err(executorStage.value, `${stageLabel}: executor must be one of: ${EXECUTORS.join(', ')}.`)
+      else stage.executor = value as StageExecutor
+    }
+
+    const artifactsPair = sp.get('artifacts')
+    if (artifactsPair) {
+      const sub = isMap(artifactsPair.value) ? mapPairs(artifactsPair.value) : null
+      if (!sub) err(artifactsPair.value, `${stageLabel}: "artifacts" must be a mapping with "paths".`)
+      else {
+        for (const [key, pair] of sub) if (key !== 'paths' && key !== 'expireDays') err(pair.key, `${stageLabel}: unknown artifacts key "${key}". Allowed: paths, expireDays.`)
+        const paths = globList(sub.get('paths'), artifactsPair.value, `${stageLabel}: artifacts.paths`, err)
+        const expirePair = sub.get('expireDays')
+        const expire = expirePair ? scalarValue(expirePair.value) : undefined
+        if (expirePair && (typeof expire !== 'number' || !Number.isInteger(expire) || expire < 1 || expire > 365)) {
+          err(expirePair.value, `${stageLabel}: artifacts.expireDays must be a whole number from 1 to 365.`)
+        }
+        if (paths) stage.artifacts = { paths, ...(typeof expire === 'number' && Number.isInteger(expire) && expire >= 1 && expire <= 365 ? { expireDays: expire } : {}) }
+      }
+    }
+    const cachePair = sp.get('cache')
+    if (cachePair) {
+      const sub = isMap(cachePair.value) ? mapPairs(cachePair.value) : null
+      if (!sub) err(cachePair.value, `${stageLabel}: "cache" must be a mapping with "key" and "paths".`)
+      else {
+        for (const [key, pair] of sub) if (key !== 'paths' && key !== 'key') err(pair.key, `${stageLabel}: unknown cache key "${key}". Allowed: key, paths.`)
+        const keyPair = sub.get('key')
+        const key = keyPair ? scalarValue(keyPair.value) : undefined
+        if (typeof key !== 'string' || !key.trim() || key.length > 200) err(keyPair?.value ?? cachePair.value, `${stageLabel}: cache.key must be a non-empty string (max 200 characters).`)
+        const paths = globList(sub.get('paths'), cachePair.value, `${stageLabel}: cache.paths`, err)
+        if (paths && typeof key === 'string' && key.trim() && key.length <= 200) stage.cache = { key: key.trim(), paths }
+      }
+    }
+    const reportsPair = sp.get('reports')
+    if (reportsPair) {
+      const sub = isMap(reportsPair.value) ? mapPairs(reportsPair.value) : null
+      if (!sub) err(reportsPair.value, `${stageLabel}: "reports" must be a mapping such as { junit: "reports/*.xml" }.`)
+      else {
+        for (const [key, pair] of sub) if (key !== 'junit') err(pair.key, `${stageLabel}: unknown reports key "${key}". Allowed: junit.`)
+        const junitPair = sub.get('junit')
+        if (junitPair) {
+          const value = scalarValue(junitPair.value)
+          if (!validWorkspaceGlob(value)) err(junitPair.value, `${stageLabel}: reports.junit must be a workspace-relative path or glob.`)
+          else stage.reports = { junit: value }
+        }
+      }
+    }
+
+    const runnable = type === 'run' || type === 'test' || type === 'build'
+    if (runnable && !stage.run) err(item, `${stageLabel}: "${type}" stages need a "run" command.`)
+    if (type === 'deploy') {
+      if (!stage.environment) err(item, `${stageLabel}: deploy stages must set "environment".`)
+      else if (environments && !environments.includes(stage.environment)) {
+        err(sp.get('environment')!.value, `${stageLabel}: environment "${stage.environment}" does not exist. Known environments: ${environments.join(', ') || 'none'}.`)
+      }
+      if (!stage.manifest && !stage.run) err(item, `${stageLabel}: deploy stages need a "manifest".`)
+    } else if (stage.environment) {
+      err(sp.get('environment')!.value, `${stageLabel}: "environment" is only valid on deploy stages.`)
+    }
+    if (stage.executor === 'kubernetes' && !runnable) err(executorStage!.value, `${stageLabel}: the kubernetes executor is only available for run, test and build stages.`)
+    const effective = runnable ? stage.executor ?? executor : undefined
+    if (effective === 'kubernetes' && (stage.artifacts || stage.cache || stage.reports)) {
+      err(item, `${stageLabel}: artifacts, cache and reports are not supported with the kubernetes executor yet.`)
+    }
+    stages.push(stage)
+  })
+
+  const names = new Set(stages.map(s => s.name))
+  for (const { stage, node, deps } of needsNodes) {
+    for (const dep of deps) {
+      if (dep === stage) err(node, `Stage "${stage}" cannot need itself.`)
+      else if (!names.has(dep)) err(node, `Stage "${stage}" needs unknown stage "${dep}".`)
+    }
+  }
+  const cycle = findCycle(stages)
+  if (cycle) err(nameNodes.get(cycle[0]), `Stage dependencies form a cycle: ${cycle.join(' -> ')}.`)
+
+  if (errors.length) return { ok: false, errors: errors.sort((a, b) => (a.line ?? 0) - (b.line ?? 0)) }
+  return { ok: true, stages, ...(runsOn?.length ? { runsOn } : {}), ...(executor ? { executor } : {}) }
+}
+
+export function formatSpecErrors(errors: SpecError[], path = DEFAULT_DEFINITION_PATH): string {
+  return errors.map(e => `${path}${e.line ? `:${e.line}` : ''}: ${e.message}`).join('\n')
+}
+
+type EngineFields = Pick<PipelineStage, 'artifacts' | 'cache' | 'reports' | 'runsOn' | 'executor' | 'dependsOn'>
+
+/** Validate engine fields on stages edited through the UI/API (YAML stages are checked by parsePipelineYaml). */
+export function stageEngineProblems(stages: PipelineStage[], pipelineExecutor?: StageExecutor): string[] {
+  const problems: string[] = []
+  for (const s of stages as (PipelineStage & EngineFields)[]) {
+    const label = `Stage "${s.name}"`
+    const runnable = s.type === 'run' || s.type === 'test' || s.type === 'build'
+    if (s.dependsOn !== undefined && (!Array.isArray(s.dependsOn) || s.dependsOn.some(d => typeof d !== 'string'))) problems.push(`${label}: dependsOn must be a list of stage names.`)
+    if (s.runsOn !== undefined && !normalizeLabels(s.runsOn)) problems.push(`${label}: runsOn must be a list of labels.`)
+    if (s.executor !== undefined && !EXECUTORS.includes(s.executor)) problems.push(`${label}: executor must be one of: ${EXECUTORS.join(', ')}.`)
+    if (s.executor === 'kubernetes' && !runnable) problems.push(`${label}: the kubernetes executor is only available for run, test and build stages.`)
+    if (s.artifacts !== undefined) {
+      const a = s.artifacts
+      if (!a || !Array.isArray(a.paths) || !a.paths.length || a.paths.length > 50 || !a.paths.every(validWorkspaceGlob)
+        || (a.expireDays !== undefined && (!Number.isInteger(a.expireDays) || a.expireDays < 1 || a.expireDays > 365))) {
+        problems.push(`${label}: artifacts need 1-50 workspace-relative paths and an optional expireDays of 1-365.`)
+      }
+    }
+    if (s.cache !== undefined) {
+      const c = s.cache
+      if (!c || typeof c.key !== 'string' || !c.key.trim() || c.key.length > 200 || !Array.isArray(c.paths)
+        || !c.paths.length || c.paths.length > 50 || !c.paths.every(validWorkspaceGlob)) {
+        problems.push(`${label}: cache needs a key and 1-50 workspace-relative paths.`)
+      }
+    }
+    if (s.reports !== undefined && !(s.reports && (s.reports.junit === undefined || validWorkspaceGlob(s.reports.junit)))) {
+      problems.push(`${label}: reports.junit must be a workspace-relative path or glob.`)
+    }
+    const effective = runnable ? s.executor ?? pipelineExecutor : undefined
+    if (effective === 'kubernetes' && (s.artifacts || s.cache || s.reports)) {
+      problems.push(`${label}: artifacts, cache and reports are not supported with the kubernetes executor yet.`)
+    }
+  }
+  return problems
+}
+
+export interface PipelineEngineInput {
+  definitionSource?: unknown
+  definitionPath?: unknown
+  runsOn?: unknown
+  executor?: unknown
+}
+
+/** Validate pipeline-level engine fields from a create/update request. Only keys present in the input are returned. */
+export function pipelineEngineFields(body: PipelineEngineInput):
+  { ok: true; fields: { definitionSource?: 'ui' | 'repo'; definitionPath?: string; runsOn?: string[]; executor?: StageExecutor } } | { ok: false; error: string } {
+  const fields: { definitionSource?: 'ui' | 'repo'; definitionPath?: string; runsOn?: string[]; executor?: StageExecutor } = {}
+  if (body.definitionSource !== undefined) {
+    if (body.definitionSource !== 'ui' && body.definitionSource !== 'repo') return { ok: false, error: 'definitionSource must be "ui" or "repo".' }
+    fields.definitionSource = body.definitionSource
+  }
+  if (body.definitionPath !== undefined && body.definitionPath !== '') {
+    if (!validDefinitionPath(body.definitionPath)) return { ok: false, error: 'definitionPath must be a repository-relative file path such as .vyncicd.yml.' }
+    fields.definitionPath = body.definitionPath
+  }
+  if (body.runsOn !== undefined) {
+    const labels = normalizeLabels(body.runsOn)
+    if (!labels) return { ok: false, error: 'runsOn must be a list of labels (letters, digits, ".", "_" or "-").' }
+    fields.runsOn = labels
+  }
+  if (body.executor !== undefined && body.executor !== '') {
+    if (!EXECUTORS.includes(body.executor as StageExecutor)) return { ok: false, error: `executor must be one of: ${EXECUTORS.join(', ')}.` }
+    fields.executor = body.executor as StageExecutor
+  }
+  return { ok: true, fields }
+}
+
+function mapPairs(map: YAMLMap): Map<string, Pair> {
+  const out = new Map<string, Pair>()
+  for (const pair of map.items as Pair[]) {
+    const key = scalarValue(pair.key)
+    out.set(String(key), pair)
+  }
+  return out
+}
+
+function scalarValue(node: unknown): unknown {
+  return isScalar(node) ? node.value : node === null || node === undefined ? undefined : node
+}
+
+function globList(pair: Pair | undefined, parent: unknown, label: string, err: (node: unknown, message: string) => void): string[] | null {
+  if (!pair) { err(parent, `${label} is required.`); return null }
+  const values = isSeq(pair.value) ? pair.value.items.map(scalarValue) : [scalarValue(pair.value)]
+  if (!values.length || values.length > 50 || values.some(v => !validWorkspaceGlob(v))) {
+    err(pair.value ?? pair.key, `${label} must be 1-50 workspace-relative paths or globs (no "..", no absolute paths).`)
+    return null
+  }
+  return values as string[]
+}
+
+/** Example shown in the UI and docs. */
+export const PIPELINE_YAML_EXAMPLE = `version: 1
+runsOn: [linux]            # optional: runner labels required for this pipeline
+stages:
+  - name: install
+    type: build
+    run: npm ci
+    cache:
+      key: npm-{{hashFiles('package-lock.json')}}
+      paths: [node_modules]
+  - name: lint
+    run: npm run lint
+    needs: [install]
+  - name: test
+    type: test
+    run: npm test -- --reporter=junit --output=reports/junit.xml
+    needs: [install]
+    reports:
+      junit: reports/*.xml
+  - name: build
+    type: build
+    run: npm run build
+    needs: [lint, test]
+    artifacts:
+      paths: [dist/**]
+      expireDays: 14
+  - name: deploy-dev
+    type: deploy
+    environment: dev
+    needs: [build]
+    manifest: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata: { name: demo, namespace: demo }
+      data: { image: "\${IMAGE}" }
+`
