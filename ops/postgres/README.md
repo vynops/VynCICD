@@ -25,7 +25,7 @@ To use PostgreSQL, set `VYNCICD_DATABASE_URL` in `.env.local`.
 ```bash
 node ops/backup/backup.mjs backup --files      # take a file backup first
 pm2 stop vyncicd
-set -a; . ./.env.local; set +a                 # loads VYNCICD_DATABASE_URL
+set -a; . <(tr -d '\r' < .env.local); set +a     # loads VYNCICD_DATABASE_URL
 node ops/postgres/pg-tool.mjs migrate
 node ops/postgres/pg-tool.mjs import --data ./data
 node ops/postgres/pg-tool.mjs verify --data ./data

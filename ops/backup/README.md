@@ -22,10 +22,10 @@ Restore checks the archive checksum and every file hash before it touches `data/
 2. Run `node ops/postgres/pg-tool.mjs import --data ./data`, then `verify --data ./data`.
 3. Start the app.
 
-Nightly cron for the `vyncicd` user (`crontab -e`). The cron job loads `.env.local` so that database mode is used:
+Nightly cron for the `vyncicd` user (`crontab -e`). The cron job loads `.env.local` (stripping Windows line endings) so that database mode is used:
 
 ```cron
-15 2 * * * cd /home/vyncicd/vyncicd && set -a && . ./.env.local && set +a && node ops/backup/backup.mjs backup --out /home/vyncicd/backups --keep 14 >> /home/vyncicd/backups/backup.log 2>&1
+15 2 * * * /bin/bash -c 'cd /home/vyncicd/vyncicd && set -a && . <(tr -d "\r" < .env.local) && set +a && node ops/backup/backup.mjs backup --out /home/vyncicd/backups --keep 14' >> /home/vyncicd/backups/backup.log 2>&1
 ```
 
 Copy archives off the server regularly. A backup kept only on the same disk does not protect against losing that disk.
