@@ -1,6 +1,7 @@
 import fs from 'fs'
 import path from 'path'
 import { writeFileSync } from 'atomically'
+import { databaseEnabled, dbLoad, dbSave } from '@/lib/doc-store'
 
 interface DayUsage {
   requests: number
@@ -32,6 +33,7 @@ function emptyUsage(): DayUsage {
 }
 
 function read(): UsageStore {
+  if (databaseEnabled()) return dbLoad<UsageStore>('copilot-usage.json') ?? {}
   try {
     return JSON.parse(fs.readFileSync(FILE, 'utf8')) as UsageStore
   } catch (error) {
@@ -60,6 +62,7 @@ export function recordUsage(provider: CopilotProvider, model: string, promptToke
   const usage = { requests: 1, promptTokens, completionTokens, totalTokens: promptTokens + completionTokens }
   addUsage(day, usage)
   addUsage(entry, usage)
+  if (databaseEnabled()) return dbSave('copilot-usage.json', store)
   fs.mkdirSync(DATA_DIR, { recursive: true })
   writeFileSync(FILE, JSON.stringify(store, null, 2))
 }

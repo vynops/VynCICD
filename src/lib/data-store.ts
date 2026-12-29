@@ -1,17 +1,20 @@
 import fs from 'fs'
 import path from 'path'
 import crypto from 'crypto'
+import { databaseEnabled, dbLoad, dbSave } from '@/lib/doc-store'
 
 const DATA = path.join(process.cwd(), 'data')
 const ensure = () => { if (!fs.existsSync(DATA)) fs.mkdirSync(DATA, { recursive: true }) }
 
 function load<T>(file: string, def: T): T {
+  if (databaseEnabled()) return dbLoad<T>(file) ?? def
   ensure()
   const f = path.join(DATA, file)
   if (!fs.existsSync(f)) return def
   try { return JSON.parse(fs.readFileSync(f, 'utf8')) as T } catch { return def }
 }
 function save(file: string, data: unknown) {
+  if (databaseEnabled()) return dbSave(file, data)
   ensure()
   fs.writeFileSync(path.join(DATA, file), JSON.stringify(data, null, 2), 'utf8')
 }
@@ -262,12 +265,16 @@ export function savePipelines(p: Pipeline[]) { save('pipelines.json', p) }
 
 export function loadRuns(): PipelineRun[] { return load('runs.json', []) }
 export function saveRuns(r: PipelineRun[]) { save('runs.json', r) }
+/** Number of runs kept (newest first); VYNCICD_RUN_RETENTION overrides the default of 500. */
+export function runRetention(): number {
+  const n = Number(process.env.VYNCICD_RUN_RETENTION)
+  return Number.isSafeInteger(n) && n >= 50 ? n : 500
+}
 export function addRun(run: Omit<PipelineRun, 'id'>): PipelineRun {
   const runs = loadRuns()
   const r: PipelineRun = { ...run, id: crypto.randomUUID() }
   runs.unshift(r)
-  // Keep last 500 runs
-  saveRuns(runs.slice(0, 500))
+  saveRuns(runs.slice(0, runRetention()))
   emitRunStatus(r)
   return r
 }

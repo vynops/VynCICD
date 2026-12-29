@@ -27,6 +27,7 @@ function fixture() {
         error: state.statusError, mutate() {},
       }) }
       if (name === '@/lib/fetch-json') return { fetchJson() { throw new Error('Unexpected SSR fetch') } }
+      if (name === '@/lib/doc-store') return load('src/lib/doc-store.ts')
       if (name === '@/lib/auth') {
         const requireRole = async (_req, minimum) => {
           assert.equal(minimum, 'admin')

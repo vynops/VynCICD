@@ -2,6 +2,7 @@ import fs from 'fs'
 import path from 'path'
 import crypto from 'crypto'
 import type { PipelineRun } from '@/lib/data-store'
+import { databaseEnabled, dbLoad, dbSave } from '@/lib/doc-store'
 
 export type SecretScope = 'pipeline' | 'environment'
 
@@ -77,6 +78,11 @@ function decrypt(secret: StoredSecret): string {
 }
 
 function loadAll(): StoredSecret[] {
+  if (databaseEnabled()) {
+    const stored = dbLoad<unknown>('secrets.json') ?? []
+    if (!Array.isArray(stored)) throw new Error('Stored secrets are not a list.')
+    return stored as StoredSecret[]
+  }
   const file = secretsFile()
   if (!fs.existsSync(file)) return []
   // A corrupt secrets file must fail loudly; silently returning [] would drop every secret on the next save.
@@ -86,6 +92,7 @@ function loadAll(): StoredSecret[] {
 }
 
 function saveAll(secrets: StoredSecret[]) {
+  if (databaseEnabled()) return dbSave('secrets.json', secrets)
   writePrivate(secretsFile(), JSON.stringify(secrets, null, 2))
 }
 

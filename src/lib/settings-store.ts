@@ -1,5 +1,6 @@
 import fs from 'fs'
 import path from 'path'
+import { databaseEnabled, dbLoad, dbSave } from '@/lib/doc-store'
 
 export interface AppSettings {
   // Git providers
@@ -170,10 +171,16 @@ const ENV_SEEDED: ReadonlyArray<keyof AppSettings> = [
 ]
 
 export function getSettings(): AppSettings {
-  ensureDir()
-  if (!fs.existsSync(SETTINGS_FILE)) return { ...DEFAULTS }
+  let stored: Partial<AppSettings> | undefined
+  if (databaseEnabled()) {
+    stored = dbLoad<Partial<AppSettings>>('settings.json')
+    if (!stored) return { ...DEFAULTS }
+  } else {
+    ensureDir()
+    if (!fs.existsSync(SETTINGS_FILE)) return { ...DEFAULTS }
+  }
   try {
-    const raw = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')) as Partial<AppSettings>
+    const raw = stored ?? JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')) as Partial<AppSettings>
     const merged: AppSettings = { ...DEFAULTS, ...raw }
     const retiredGroqModels = new Set(['llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'mixtral-8x7b-32768', 'gemma2-9b-it'])
     if (merged.aiProvider === 'groq' && retiredGroqModels.has(merged.aiModel)) merged.aiModel = DEFAULTS.aiModel
@@ -188,6 +195,10 @@ export function getSettings(): AppSettings {
 export function saveSettings(partial: Partial<AppSettings>): AppSettings {
   const current = getSettings()
   const updated: AppSettings = { ...current, ...partial }
+  if (databaseEnabled()) {
+    dbSave('settings.json', updated)
+    return updated
+  }
   ensureDir()
   fs.writeFileSync(SETTINGS_FILE, JSON.stringify(updated, null, 2), 'utf8')
   return updated

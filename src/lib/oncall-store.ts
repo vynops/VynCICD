@@ -4,17 +4,20 @@ import crypto from 'crypto'
 import { lockSync } from 'proper-lockfile'
 import { writeFileSync } from 'atomically'
 import { getSettings } from './settings-store'
+import { databaseEnabled, dbLoad, dbSave } from '@/lib/doc-store'
 
 const DATA = path.join(process.cwd(), 'data')
 const ensure = () => { if (!fs.existsSync(DATA)) fs.mkdirSync(DATA, { recursive: true }) }
 
 function load<T>(file: string, def: T): T {
+  if (databaseEnabled()) return dbLoad<T>(file) ?? def
   ensure()
   const f = path.join(DATA, file)
   if (!fs.existsSync(f)) return def
   return JSON.parse(fs.readFileSync(f, 'utf8')) as T
 }
 function save(file: string, data: unknown) {
+  if (databaseEnabled()) return dbSave(file, data)
   ensure()
   writeFileSync(path.join(DATA, file), JSON.stringify(data, null, 2), { mode: 0o600, fsync: true, timeout: 1000 })
 }
@@ -251,6 +254,13 @@ export function loadIncidents(): Incident[] {
 export function saveIncidents(incidents: Incident[]) { save('incidents.json', incidents) }
 
 export function transactIncidents<T>(change: (incidents: Incident[]) => T): T {
+  if (databaseEnabled()) {
+    // Single in-process writer: synchronous load/change/save cannot interleave.
+    const incidents = loadIncidents()
+    const result = change(incidents)
+    saveIncidents(incidents)
+    return result
+  }
   ensure()
   const release = lockSync(path.join(DATA, 'incidents.json'), { realpath: false, stale: 30000 })
   try {

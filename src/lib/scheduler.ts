@@ -4,6 +4,7 @@ import { loadEnvironments, loadPipelines, loadRepos, loadRuns, savePipelines, ty
 import { getSettings } from '@/lib/settings-store'
 import { deployStageProblems } from '@/lib/clusters'
 import { startPipelineRun } from '@/lib/pipeline-dispatch'
+import { databaseEnabled, dbLoad, dbSave } from '@/lib/doc-store'
 import { recordAuditBestEffort } from '@/lib/audit-store'
 import { cronMatches, parseCron } from '@/lib/cron'
 
@@ -12,10 +13,12 @@ type ScheduleState = Record<string, string>   // pipelineId -> last fired minute
 const stateFile = () => path.join(process.cwd(), 'data', 'schedule-state.json')
 
 function loadState(): ScheduleState {
+  if (databaseEnabled()) return dbLoad<ScheduleState>('schedule-state.json') ?? {}
   try { return JSON.parse(fs.readFileSync(stateFile(), 'utf8')) as ScheduleState } catch { return {} }
 }
 
 function saveState(state: ScheduleState) {
+  if (databaseEnabled()) return dbSave('schedule-state.json', state)
   fs.mkdirSync(path.dirname(stateFile()), { recursive: true })
   const tmp = `${stateFile()}.${process.pid}.tmp`
   fs.writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8')

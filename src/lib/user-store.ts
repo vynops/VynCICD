@@ -1,6 +1,7 @@
 import fs from 'fs'
 import path from 'path'
 import crypto from 'crypto'
+import { databaseEnabled, dbLoad, dbSave } from '@/lib/doc-store'
 
 export type UserRole = 'admin' | 'editor' | 'viewer'
 
@@ -27,10 +28,15 @@ function ensureDir() {
 }
 
 function readUsers(): User[] {
-  ensureDir()
-  if (!fs.existsSync(USERS_FILE)) return []
+  let stored: User[] | undefined
+  if (databaseEnabled()) {
+    stored = dbLoad<User[]>('users.json') ?? []
+  } else {
+    ensureDir()
+    if (!fs.existsSync(USERS_FILE)) return []
+  }
   try {
-    return (JSON.parse(fs.readFileSync(USERS_FILE, 'utf8')) as User[]).map(user => ({
+    return (stored ?? JSON.parse(fs.readFileSync(USERS_FILE, 'utf8')) as User[]).map(user => ({
       ...user,
       active: user.active !== false,
       mustChangePassword: user.mustChangePassword ?? (
@@ -46,6 +52,7 @@ function readUsers(): User[] {
 }
 
 function writeUsers(users: User[]) {
+  if (databaseEnabled()) return dbSave('users.json', users)
   ensureDir()
   fs.writeFileSync(USERS_FILE, JSON.stringify(users, null, 2), 'utf8')
 }

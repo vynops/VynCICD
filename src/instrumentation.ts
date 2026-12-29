@@ -1,5 +1,8 @@
 export async function register() {
   if (process.env.NEXT_RUNTIME === 'nodejs' && process.env.NEXT_PHASE !== 'phase-production-build') {
+    // Storage must be ready before anything below (or any request) reads data.
+    const { startDocStore } = await import('./lib/doc-store')
+    await startDocStore()
     const { secretWarnings } = await import('./lib/server-secrets')
     for (const warning of secretWarnings()) console.warn(`[security] ${warning}`)
     const { startIncidentWorker } = await import('./lib/incident-worker')

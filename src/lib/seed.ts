@@ -7,13 +7,15 @@ import path from 'path'
 import crypto from 'crypto'
 import type { Repository, Pipeline, PipelineRun, Environment, Deployment, SecurityScan } from './data-store'
 import type { Incident } from './oncall-store'
+import { databaseEnabled, dbLoad, dbSave } from '@/lib/doc-store'
 
 const DATA = path.join(process.cwd(), 'data')
 const ensure = () => { if (!fs.existsSync(DATA)) fs.mkdirSync(DATA, { recursive: true }) }
 const file = (name: string) => path.join(DATA, name)
-const written = (name: string) => fs.existsSync(file(name))
+const written = (name: string) => databaseEnabled() ? dbLoad(name) !== undefined : fs.existsSync(file(name))
 
 function write(name: string, data: unknown) {
+  if (databaseEnabled()) return dbSave(name, data)
   ensure()
   fs.writeFileSync(file(name), JSON.stringify(data, null, 2), 'utf8')
 }

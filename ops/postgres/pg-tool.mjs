@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-// PostgreSQL foundation for VynCICD (Phase 2). The app still reads and writes data/*.json;
-// these commands prepare a database and prove the data copies across losslessly.
+// PostgreSQL tooling for VynCICD. With VYNCICD_DATABASE_URL set, the app stores everything in Postgres
+// (src/lib/doc-store.ts); these commands create the schema and move data between data/*.json files and the database.
 //   VYNCICD_DATABASE_URL=postgres://... node ops/postgres/pg-tool.mjs migrate
 //   VYNCICD_DATABASE_URL=postgres://... node ops/postgres/pg-tool.mjs import [--data ./data]
 //   VYNCICD_DATABASE_URL=postgres://... node ops/postgres/pg-tool.mjs verify [--data ./data]
+//   VYNCICD_DATABASE_URL=postgres://... node ops/postgres/pg-tool.mjs export --data ./export-dir
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
@@ -117,6 +118,34 @@ export async function importData(client, dataDir) {
   return collections.map(c => ({ collection: c.collection, rows: c.rows.length }))
 }
 
+// Collections that were line-delimited files (append-only logs).
+const JSONL_COLLECTIONS = new Set(['audit'])
+
+/** Write every collection back to <collection>.json / .jsonl files (the reverse of import). */
+export async function exportData(client, outDir) {
+  const { rows } = await client.query('SELECT collection, id, position, doc FROM vyncicd_documents ORDER BY collection, position')
+  const grouped = new Map()
+  for (const r of rows) {
+    const list = grouped.get(r.collection) ?? []
+    list.push({ id: r.id, position: Number(r.position), doc: typeof r.doc === 'string' ? JSON.parse(r.doc) : r.doc })
+    grouped.set(r.collection, list)
+  }
+  fs.mkdirSync(outDir, { recursive: true, mode: 0o700 })
+  const written = []
+  for (const [collection, list] of grouped) {
+    if (!/^[A-Za-z0-9._-]+$/.test(collection)) throw new Error(`Refusing unsafe collection name: ${collection}`)
+    list.sort((a, b) => a.position - b.position)
+    const isObject = list.length === 1 && list[0].id === '_'
+    const file = path.join(outDir, `${collection}${JSONL_COLLECTIONS.has(collection) ? '.jsonl' : '.json'}`)
+    const text = JSONL_COLLECTIONS.has(collection)
+      ? list.map(r => JSON.stringify(r.doc)).join('\n') + '\n'
+      : JSON.stringify(isObject ? list[0].doc : list.map(r => r.doc), null, 2)
+    fs.writeFileSync(file, text, { encoding: 'utf8', mode: 0o600 })
+    written.push({ collection, rows: list.length, file })
+  }
+  return written
+}
+
 export async function verifyData(client, dataDir) {
   const results = []
   for (const { collection, rows } of readCollections(dataDir)) {
@@ -140,8 +169,8 @@ async function main() {
   const [command, ...rest] = process.argv.slice(2)
   const dataIdx = rest.indexOf('--data')
   const dataDir = path.resolve(dataIdx >= 0 ? rest[dataIdx + 1] : 'data')
-  if (!['migrate', 'import', 'verify'].includes(command)) {
-    console.error('Usage: pg-tool.mjs migrate|import|verify [--data DIR]   (requires VYNCICD_DATABASE_URL)')
+  if (!['migrate', 'import', 'verify', 'export'].includes(command)) {
+    console.error('Usage: pg-tool.mjs migrate|import|verify|export [--data DIR]   (requires VYNCICD_DATABASE_URL)')
     process.exitCode = 2
     return
   }
@@ -153,6 +182,9 @@ async function main() {
     } else if (command === 'import') {
       await migrate(client)
       for (const r of await importData(client, dataDir)) console.log(`imported ${r.collection}: ${r.rows}`)
+    } else if (command === 'export') {
+      if (dataIdx < 0) throw new Error('export needs --data DIR (an empty directory; never the live data dir while the app runs).')
+      for (const r of await exportData(client, dataDir)) console.log(`exported ${r.collection}: ${r.rows}`)
     } else {
       const results = await verifyData(client, dataDir)
       for (const r of results) console.log(`${r.match ? 'OK  ' : 'DIFF'} ${r.collection}: files=${r.files} database=${r.database}`)

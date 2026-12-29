@@ -3,6 +3,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import lockfile from 'proper-lockfile'
 import type { AuditEvent } from './updater-types'
+import { databaseEnabled, dbAppend, dbLoad } from '@/lib/doc-store'
 
 function logPath() { return path.join(process.cwd(), 'data', 'audit.jsonl') }
 
@@ -25,15 +26,15 @@ export function matchesAudit(event: AuditEvent, query: string): boolean {
 }
 
 export function recordAudit(actor: string, action: string, result: string, detail = '', req?: Request) {
+  const event = { id: crypto.randomUUID(), at: new Date().toISOString(), actor, action, result, detail, ip: clientIp(req) }
+  if (databaseEnabled()) return dbAppend('audit.jsonl', event)
   const filename = logPath()
   fs.mkdirSync(path.dirname(filename), { recursive: true })
   const release = lockfile.lockSync(filename, { realpath: false })
   try {
     const fd = fs.openSync(filename, 'a', 0o600)
     try {
-      fs.writeSync(fd, JSON.stringify({
-        id: crypto.randomUUID(), at: new Date().toISOString(), actor, action, result, detail, ip: clientIp(req),
-      }) + '\n')
+      fs.writeSync(fd, JSON.stringify(event) + '\n')
       fs.fsyncSync(fd)
     } finally { fs.closeSync(fd) }
   } finally { release() }
@@ -48,13 +49,15 @@ export function recordAuditBestEffort(actor: string, action: string, result: str
 }
 
 export function readAudit(limit = 100, query = '', actorNames?: ReadonlyMap<string, string>): AuditEvent[] {
+  const decorate = (events: AuditEvent[]) => events
+    .map(event => ({ ...event, actorName: actorNames?.get(event.actor) ?? event.actor }))
+    .reverse()
+    .filter(event => matchesAudit(event, query))
+    .slice(0, limit)
+  if (databaseEnabled()) return decorate(dbLoad<AuditEvent[]>('audit.jsonl') ?? [])
   try {
-    return fs.readFileSync(logPath(), 'utf8').trim().split('\n').filter(Boolean)
-      .map(line => JSON.parse(line) as AuditEvent)
-      .map(event => ({ ...event, actorName: actorNames?.get(event.actor) ?? event.actor }))
-      .reverse()
-      .filter(event => matchesAudit(event, query))
-      .slice(0, limit)
+    return decorate(fs.readFileSync(logPath(), 'utf8').trim().split('\n').filter(Boolean)
+      .map(line => JSON.parse(line) as AuditEvent))
   } catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return []
     throw error

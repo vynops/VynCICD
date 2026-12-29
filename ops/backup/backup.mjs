@@ -1,8 +1,11 @@
 #!/usr/bin/env node
 // VynCICD data backup and restore.
-//   node ops/backup/backup.mjs backup  [--data ./data] [--out ./backups] [--keep 14]
+//   node ops/backup/backup.mjs backup  [--data ./data] [--out ./backups] [--keep 14] [--files]
 //   node ops/backup/backup.mjs verify  --archive <file>
 //   node ops/backup/backup.mjs restore --archive <file> [--data ./data] --yes
+// With VYNCICD_DATABASE_URL set, `backup` exports the PostgreSQL documents (one consistent snapshot) plus
+// data/secrets.key; `--files` forces a plain data/ backup. Restoring a database backup: restore into a new
+// directory, then `node ops/postgres/pg-tool.mjs import --data <dir>`.
 // Archives contain data/ (including secrets.key, so keep them private) and an
 // internal SHA-256 manifest; a <archive>.sha256 sidecar protects the archive itself.
 import fs from 'node:fs'
@@ -135,15 +138,39 @@ function parseArgs(argv) {
   return out
 }
 
-function main() {
+/** With VYNCICD_DATABASE_URL set, back up the database (exported as data files) plus the on-disk encryption key. */
+async function createDatabaseBackup({ dataDir, outDir, keep }) {
+  const { exportData } = await import('../postgres/pg-tool.mjs')
+  const { default: pg } = await import('pg')
+  const client = new pg.Client({ connectionString: process.env.VYNCICD_DATABASE_URL })
+  fs.mkdirSync(outDir, { recursive: true, mode: 0o700 })
+  const stage = fs.mkdtempSync(path.join(outDir, '.export-'))
+  await client.connect()
+  try {
+    // REPEATABLE READ gives one consistent snapshot across all collections.
+    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY')
+    await exportData(client, stage)
+    await client.query('COMMIT')
+    const key = path.join(dataDir, 'secrets.key')
+    if (fs.existsSync(key)) fs.copyFileSync(key, path.join(stage, 'secrets.key'))
+    return createBackup({ dataDir: stage, outDir, keep })
+  } finally {
+    await client.end().catch(() => undefined)
+    fs.rmSync(stage, { recursive: true, force: true })
+  }
+}
+
+async function main() {
   const opts = parseArgs(process.argv.slice(2))
   const command = opts._[0]
   const dataDir = path.resolve(opts.data || 'data')
   if (command === 'backup') {
     const keep = Number(opts.keep ?? 14)
     if (!Number.isInteger(keep) || keep < 1) throw new Error('--keep must be a positive integer.')
-    const result = createBackup({ dataDir, outDir: path.resolve(opts.out || 'backups'), keep })
-    console.log(`Backup written: ${result.archive} (${result.files} files)${result.removed.length ? `; pruned ${result.removed.length}` : ''}`)
+    const outDir = path.resolve(opts.out || 'backups')
+    const useDb = Boolean(process.env.VYNCICD_DATABASE_URL) && opts.files !== true
+    const result = useDb ? await createDatabaseBackup({ dataDir, outDir, keep }) : createBackup({ dataDir, outDir, keep })
+    console.log(`Backup written (${useDb ? 'database' : 'files'}): ${result.archive} (${result.files} files)${result.removed.length ? `; pruned ${result.removed.length}` : ''}`)
   } else if (command === 'verify') {
     if (!opts.archive) throw new Error('--archive is required.')
     const archive = path.resolve(opts.archive)
@@ -162,8 +189,8 @@ function main() {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try { main() } catch (error) {
+  main().catch(error => {
     console.error(`[backup] ${error instanceof Error ? error.message : error}`)
     process.exitCode = 1
-  }
+  })
 }

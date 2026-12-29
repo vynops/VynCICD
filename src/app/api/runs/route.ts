@@ -37,6 +37,10 @@ export async function GET(req: NextRequest) {
   if (executionMode) runs = runs.filter(r => (r.executionMode ?? 'native') === executionMode)
   if (from) runs = runs.filter(r => Date.parse(r.startedAt) >= Date.parse(from))
   if (date) runs = runs.filter(r => new Date(r.startedAt).toISOString().slice(0, 10) === date)
-  return NextResponse.json(runs.slice(0, limit))
+  const offset = Number(req.nextUrl.searchParams.get('offset') ?? '0')
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    return NextResponse.json({ error: 'offset must be a non-negative safe integer.' }, { status: 400 })
+  }
+  return NextResponse.json(runs.slice(offset, offset + limit), { headers: { 'X-Total-Count': String(runs.length) } })
 }
 
