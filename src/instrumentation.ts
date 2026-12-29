@@ -7,6 +7,8 @@ export async function register() {
       startIncidentWorker()
       const { startScheduler } = await import('./lib/scheduler')
       startScheduler()
+      const { startExternalRunPoller } = await import('./lib/external-run-refresh')
+      startExternalRunPoller()
       const { startArtifactPruner } = await import('./lib/artifact-store')
       startArtifactPruner()
       const { onRunStatusChange } = await import('./lib/data-store')

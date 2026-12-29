@@ -99,12 +99,12 @@ const labPipelines = [
       {
         name: 'lint',
         type: 'run',
-        run: 'echo "[lint] go vet..." && docker run --rm -v "$(pwd)":/app -w /app golang:1.22-alpine go vet ./...',
+        run: 'echo "[lint] go vet..." && docker run --rm -v "$(pwd)":/app -w /app golang:1.27-alpine go vet ./...',
       },
       {
         name: 'test',
         type: 'test',
-        run: 'echo "[test] go test..." && docker run --rm -v "$(pwd)":/app -w /app golang:1.22-alpine go test ./...',
+        run: 'echo "[test] go test..." && docker run --rm -v "$(pwd)":/app -w /app golang:1.27-alpine go test ./...',
       },
       {
         name: 'build',

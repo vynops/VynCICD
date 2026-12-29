@@ -184,3 +184,42 @@ test('commit status maps run states to each Git provider and skips runs without 
   assert.equal(await publishCommitStatus(run({ id: 'p3' }), settings, async () => { throw new Error('down') }), 'failed')
   assert.equal(calls.length, 1)
 })
+
+test('external run poller completes active Argo CD and Jenkins runs and tolerates per-run failures', async () => {
+  let runs = [
+    { id: 'a1', pipelineId: 'p1', status: 'running', executionMode: 'argocd', argoCdApplication: 'app1', startedAt: '2026-01-01T00:00:00Z' },
+    { id: 'a2', pipelineId: 'p2', status: 'running', executionMode: 'argocd', argoCdApplication: 'broken' },
+    { id: 'j1', pipelineId: 'p3', status: 'running', executionMode: 'jenkinsfile', jenkinsBuildUrl: 'http://j/1/' },
+    { id: 'n1', pipelineId: 'p4', status: 'running', executionMode: 'native' },
+    { id: 'a3', pipelineId: 'p5', status: 'success', executionMode: 'argocd', argoCdApplication: 'app1' },
+  ]
+  let pipelines = ['p1', 'p2', 'p3'].map((id, i) => ({ id, lastRunId: ['a1', 'a2', 'j1'][i], lastRunStatus: 'running' }))
+  const polled = []
+  const { refreshActiveExternalRuns } = load('src/lib/external-run-refresh.ts', {
+    '@/lib/argocd': { getArgoApplication: async name => {
+      polled.push(name)
+      if (name === 'broken') throw new Error('argo unreachable')
+      return { status: { sync: { status: 'Synced' }, health: { status: 'Healthy' } }, spec: { destination: { namespace: 'dev' } } }
+    } },
+    '@/lib/jenkins': { getJenkinsQueue: async () => ({}), getJenkinsBuild: async url => ({ building: false, result: 'FAILURE', number: 1, url }) },
+    '@/lib/data-store': {
+      loadRuns: () => runs,
+      updateRun: (id, patch) => { runs = runs.map(r => r.id === id ? { ...r, ...patch } : r); return runs.find(r => r.id === id) },
+      loadPipelines: () => pipelines,
+      savePipelines: next => { pipelines = next },
+    },
+    '@/lib/external-deployment': { recordExternalDeployment: () => null },
+    '@/lib/audit-store': { recordAuditBestEffort: () => {} },
+  })
+  const warn = console.warn
+  console.warn = () => {}
+  try { assert.equal(await refreshActiveExternalRuns(), 3) } finally { console.warn = warn }
+  assert.deepEqual(polled.sort(), ['app1', 'broken'])
+  const byId = Object.fromEntries(runs.map(r => [r.id, r]))
+  assert.equal(byId.a1.status, 'success')
+  assert.ok(byId.a1.finishedAt)
+  assert.equal(byId.a2.status, 'running')
+  assert.equal(byId.j1.status, 'failed')
+  assert.equal(byId.n1.status, 'running')
+  assert.deepEqual(pipelines.map(p => p.lastRunStatus), ['success', 'running', 'failed'])
+})
