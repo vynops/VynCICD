@@ -83,7 +83,7 @@ test('pipeline YAML errors carry line numbers', () => {
   assert.match(spec.formatSpecErrors(result.errors), /^\.vyncicd\.yml:4: /m)
 })
 
-test('pipeline YAML rejects cycles, top-level typos and k8s stages with artifacts', () => {
+test('pipeline YAML rejects cycles, top-level typos and accepts k8s stages with artifacts', () => {
   const cycle = spec.parsePipelineYaml('stages:\n  - name: a\n    run: x\n    needs: b\n  - name: b\n    run: y\n    needs: a\n')
   assert.equal(cycle.ok, false)
   assert.match(cycle.errors[0].message, /cycle: (a -> b -> a|b -> a -> b)/)
@@ -91,8 +91,8 @@ test('pipeline YAML rejects cycles, top-level typos and k8s stages with artifact
   assert.equal(typo.ok, false)
   assert.equal(typo.errors.find(e => /Unknown top-level key "stage"/.test(e.message)).line, 1)
   const k8s = spec.parsePipelineYaml('executor: kubernetes\nstages:\n  - name: a\n    run: x\n    artifacts: { paths: [dist] }\n')
-  assert.equal(k8s.ok, false)
-  assert.match(k8s.errors[0].message, /not supported with the kubernetes executor/)
+  assert.equal(k8s.ok, true)
+  assert.deepEqual(k8s.stages[0].artifacts.paths, ['dist'])
   const traversal = spec.parsePipelineYaml('stages:\n  - name: a\n    run: x\n    artifacts: { paths: [../etc] }\n')
   assert.equal(traversal.ok, false)
 })

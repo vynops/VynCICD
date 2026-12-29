@@ -499,7 +499,7 @@ test('manual trigger refuses deploy stages without a valid environment target be
       addRun() { throw new Error('must not create a run') },
     },
     '@/lib/settings-store': { getSettings: () => ({}) },
-    '@/lib/pipeline-dispatch': { startPipelineRun() { throw new Error('must not start a run') } },
+    '@/lib/pipeline-dispatch': { needsDefinition: () => false, startPipelineRun() { throw new Error('must not start a run') } },
   })
   const call = route => route.POST(new Request('http://localhost/api/pipelines/p1/trigger', { method: 'POST' }), { params: Promise.resolve({ id: 'p1' }) })
 

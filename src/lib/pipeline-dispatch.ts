@@ -7,6 +7,8 @@ import { isDagStages, stageGraphProblems } from '@/lib/stage-graph'
 import { resolvePipelineDefinition, type ResolvedDefinition } from '@/lib/pipeline-source'
 import { deployStageProblems } from '@/lib/clusters'
 import { pickSupplyChainFields } from '@/lib/supply-chain'
+import { pipelineUsesTemplates, resolveUiPipeline } from '@/lib/pipeline-spec'
+import { loadTemplates } from '@/lib/template-store'
 
 export type RunContext = Pick<PipelineRun,
   'repoFullName' | 'branch' | 'commit' | 'commitSha' | 'commitMessage' | 'author' | 'authorEmail' | 'trigger' | 'cloneUrl' | 'provider'>
@@ -21,13 +23,33 @@ export interface StartOptions {
 
 const RUNNABLE = new Set<PipelineStage['type']>(['run', 'test', 'build'])
 
-/** Fetch the repository definition for a run at the exact commit when known, else at the branch head. */
-export function resolveRunDefinition(pipeline: Pipeline, context: Pick<RunContext, 'repoFullName' | 'branch' | 'commitSha'>, settings: AppSettings) {
+/** Fetch the repository definition for a run at the exact commit when known, else at the branch head.
+ *  UI-defined pipelines that use templates are expanded here as well, so callers check the resolved stages. */
+export async function resolveRunDefinition(pipeline: Pipeline, context: Pick<RunContext, 'repoFullName' | 'branch' | 'commitSha'>, settings: AppSettings): Promise<ResolvedDefinition> {
+  const environments = loadEnvironments().map(e => e.name)
+  const templates = loadTemplates()
+  if (pipeline.definitionSource !== 'repo' && pipelineUsesTemplates(pipeline)) {
+    const ref = context.commitSha || context.branch
+    const spec = resolveUiPipeline(pipeline, { environments, templates })
+    if (!spec.ok) {
+      return { ok: false, path: 'pipeline', ref, errors: spec.errors,
+        error: `Invalid templated pipeline: ${spec.errors.map(e => e.message).join(' ')}` }
+    }
+    return { ok: true, path: 'pipeline', ref, stages: spec.stages,
+      ...(spec.runsOn ? { runsOn: spec.runsOn } : {}), ...(spec.executor ? { executor: spec.executor } : {}),
+      ...(spec.templates ? { templates: spec.templates } : {}), ...(spec.warnings ? { warnings: spec.warnings } : {}) }
+  }
   return resolvePipelineDefinition(pipeline, {
     repoFullName: context.repoFullName,
     ref: context.commitSha || context.branch,
-    environments: loadEnvironments().map(e => e.name),
+    environments,
+    templates,
   }, settings)
+}
+
+/** True when run creation must resolve a definition (repository file or templates) before building stages. */
+export function needsDefinition(pipeline: Pipeline): boolean {
+  return (pipeline.executionMode ?? 'native') === 'native' && (pipeline.definitionSource === 'repo' || pipelineUsesTemplates(pipeline))
 }
 
 /** Create a run for the pipeline and hand it to its execution engine.
@@ -35,13 +57,15 @@ export function resolveRunDefinition(pipeline: Pipeline, context: Pick<RunContex
 export async function startPipelineRun(pipeline: Pipeline, context: RunContext, settings: AppSettings, options: StartOptions = {}): Promise<PipelineRun> {
   const mode = pipeline.executionMode ?? 'native'
   const fromRepo = mode === 'native' && pipeline.definitionSource === 'repo'
+  const resolve = needsDefinition(pipeline)
   let source: PipelineStage[] = pipeline.stages
   let executor = pipeline.executor
   let definitionError: string | undefined
   let definitionRunsOn: string[] = []
   let definitionSha: string | undefined
+  let templates: string[] | undefined
 
-  if (fromRepo) {
+  if (resolve) {
     const definition = options.definition ?? await resolveRunDefinition(pipeline, context, settings)
     if (!definition.ok) definitionError = definition.error
     else {
@@ -49,14 +73,15 @@ export async function startPipelineRun(pipeline: Pipeline, context: RunContext, 
       executor = definition.executor ?? executor
       definitionRunsOn = definition.runsOn ?? []
       definitionSha = definition.sha
+      templates = definition.templates
     }
   }
   if (mode === 'native' && !definitionError) {
     const problems = stageGraphProblems(source)
     if (problems.length) definitionError = `Invalid stage graph: ${problems.join(' ')}`
-    else if (fromRepo) {
+    else if (resolve) {
       const deploy = deployStageProblems(source, loadEnvironments())
-      if (deploy.length) definitionError = `Pipeline file ${pipeline.definitionPath || '.vyncicd.yml'}: ${deploy.join(' ')}`
+      if (deploy.length) definitionError = `${fromRepo ? `Pipeline file ${pipeline.definitionPath || '.vyncicd.yml'}` : 'Templated pipeline'}: ${deploy.join(' ')}`
     }
   }
 
@@ -106,6 +131,7 @@ export async function startPipelineRun(pipeline: Pipeline, context: RunContext, 
     executionMode: mode,
     ...(fromRepo ? { definitionSource: 'repo' as const, definitionPath: pipeline.definitionPath || '.vyncicd.yml' } : {}),
     ...(definitionSha && !context.commitSha ? { checkoutSha: definitionSha } : {}),
+    ...(templates?.length ? { templates } : {}),
     ...(mode === 'native' && runsOn.length ? { runsOn } : {}),
     ...(definitionError ? { error: definitionError, finishedAt: now, durationMs: 0 } : {}),
     ...(mode === 'argocd' ? { argoCdApplication: pipeline.argoCdApplication, argoCdUrl: settings.argoCdUrl } : {}),

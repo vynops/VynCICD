@@ -88,6 +88,11 @@ export async function PATCH(
     recordAuditBestEffort('runner', 'pipeline.run.complete', 'denied', `run=${id};reason=awaiting_approval`, req)
     return NextResponse.json({ error: 'Run is waiting for approval.', code: 'approval_required' }, { status: 409 })
   }
+  // A user-cancelled run stays cancelled; the runner may still report a late failure or success.
+  if (previous?.status === 'cancelled' && body.status !== 'cancelled') {
+    recordAuditBestEffort('runner', 'pipeline.run.complete', 'denied', `run=${id};reason=run_cancelled`, req)
+    return NextResponse.json({ error: 'Run was cancelled.', code: 'run_not_active' }, { status: 409 })
+  }
   if (previous && body.status === 'success') {
     const environments = loadEnvironments()
     const blocked = previous.stages.some(s => !['success', 'skipped'].includes(s.status)

@@ -40,7 +40,7 @@ export function globToRegExp(pattern) {
   return new RegExp(`^${re}$`)
 }
 
-function safeRelative(pattern) {
+export function safeRelative(pattern) {
   return typeof pattern === 'string' && pattern.trim() && !pattern.startsWith('/') && !pattern.startsWith('-')
     && !pattern.includes('\\') && !pattern.includes('\0') && !pattern.split('/').includes('..')
 }
@@ -80,6 +80,34 @@ export function expandGlobs(workDir, patterns, limit = 100000) {
     for (const file of files) if (re.test(file)) found.add(file)
   }
   return Array.from(found).sort()
+}
+
+/**
+ * Same matching as expandGlobs, but over a list of relative file paths (e.g. listed inside a build pod).
+ * Plain paths match a listed file or a directory containing listed files.
+ */
+export function matchFileList(fileList, patterns) {
+  const found = new Set()
+  for (const raw of patterns ?? []) {
+    if (!safeRelative(raw)) continue
+    const pattern = raw.replace(/^\.\//, '').replace(/\/+$/, '')
+    if (!GLOB_CHARS.test(pattern)) {
+      if (fileList.some(f => f === pattern || f.startsWith(`${pattern}/`))) found.add(pattern)
+      continue
+    }
+    const re = globToRegExp(pattern)
+    for (const file of fileList) if (re.test(file)) found.add(file)
+  }
+  return Array.from(found).sort()
+}
+
+/** File patterns referenced by `{{hashFiles(...)}}` in a cache key template. */
+export function hashFilesPatterns(template) {
+  const out = []
+  for (const m of String(template ?? '').matchAll(/\{\{\s*hashFiles\(([^)]*)\)\s*\}\}/g)) {
+    for (const a of String(m[1]).matchAll(/'([^']*)'|"([^"]*)"/g)) out.push(a[1] ?? a[2])
+  }
+  return out
 }
 
 // ── tar ───────────────────────────────────────────────────────────────────────
@@ -234,8 +262,9 @@ export function cacheEntryId(run, resolvedKey) {
   return createHash('sha256').update(`${run.pipelineId}\n${run.branch}\n${resolvedKey}`).digest('hex')
 }
 
-export async function restoreCache({ cacheDir, run, stage, workDir, env }) {
-  const key = resolveCacheKey(stage.cache.key, workDir, env)
+/** `keyDir` (default workDir) is where `hashFiles()` inputs are read; the entry is extracted into workDir. */
+export async function restoreCache({ cacheDir, run, stage, workDir, env, keyDir = workDir }) {
+  const key = resolveCacheKey(stage.cache.key, keyDir, env)
   const id = cacheEntryId(run, key)
   const file = path.join(cacheDir, `${id}.tgz`)
   if (!existsSync(file)) return { hit: false, id, key }

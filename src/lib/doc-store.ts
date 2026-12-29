@@ -51,6 +51,9 @@ interface StoreState {
   lastError: string | null
   lastFlushAt: string | null
   retryTimer: ReturnType<typeof setTimeout> | null
+  /** HA fencing: runs inside every flush transaction before COMMIT; throws when this instance lost leadership. */
+  fence?: ((client: QueryClient) => Promise<void>) | null
+  fenced?: boolean
 }
 
 function state(): StoreState {
@@ -184,6 +187,7 @@ export async function flushDocStore(): Promise<void> {
         const snapshot: Collection = { json: w.json, persisted: w.entry.persisted, dirty: false }
         results.push({ entry: w.entry, persisted: await writeCollection(client, w.name, snapshot) })
       }
+      if (s.fence) await s.fence(client)
       await client.query('COMMIT')
       for (const r of results) r.entry.persisted = r.persisted
       s.lastError = null
@@ -196,6 +200,7 @@ export async function flushDocStore(): Promise<void> {
       }
       for (const w of work) w.entry.dirty = true
       s.lastError = error instanceof Error ? error.message : String(error)
+      if (s.fenced) throw error
       console.error('[storage] Postgres write failed; retrying in 2s:', s.lastError)
       if (!s.retryTimer) s.retryTimer = setTimeout(() => { s.retryTimer = null; scheduleFlush() }, 2000)
       throw error
@@ -277,7 +282,20 @@ export function resetDocStore(): void {
   const s = state()
   if (s.retryTimer) clearTimeout(s.retryTimer)
   s.connect = null; s.collections.clear(); s.hydrated = false; s.flushing = null; s.scheduled = false
-  s.lastError = null; s.lastFlushAt = null; s.retryTimer = null
+  s.lastError = null; s.lastFlushAt = null; s.retryTimer = null; s.fence = null; s.fenced = false
+}
+
+/** HA: check leadership inside every write transaction (see lib/ha-leader). */
+export function setDocStoreFence(check: ((client: QueryClient) => Promise<void>) | null): void {
+  state().fence = check
+}
+
+/** HA: this instance lost leadership — never write to Postgres again (pending changes are dropped). */
+export function fenceDocStore(): void {
+  const s = state()
+  s.fenced = true
+  s.connect = null
+  if (s.retryTimer) { clearTimeout(s.retryTimer); s.retryTimer = null }
 }
 
 /** Connect with VYNCICD_DATABASE_URL and hydrate, retrying for up to ~60s; exits the process if it never succeeds. */

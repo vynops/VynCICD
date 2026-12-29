@@ -2,7 +2,7 @@
 #
 # Apply once per cluster:   kubectl apply -f ops/k8s-runner/build-namespace.yaml
 # Then create a kubeconfig for the "vyncicd-runner" ServiceAccount (see README.md) and point the runner's
-# RUNNER_K8S_KUBECONFIG at it. The runner can only manage pods, pod logs and secrets in this namespace.
+# RUNNER_K8S_KUBECONFIG at it. The runner can only manage pods, pod logs, pod exec and secrets in this namespace.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -42,6 +42,11 @@ rules:
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get", "list", "watch"]
+  # Copies stage inputs/outputs (artifacts, cache, JUnit reports) through the build pod's "collect"
+  # sidecar with `kubectl exec ... tar`. "get" is needed by WebSocket-based exec (kubectl 1.30+).
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create", "get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

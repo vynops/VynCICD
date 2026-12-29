@@ -5,7 +5,8 @@ import { recordAuditBestEffort } from '@/lib/audit-store'
 import { deployEnvironments, deployStageProblems, normalizeStages } from '@/lib/clusters'
 import { deleteScopeSecrets } from '@/lib/vault-store'
 import { validateCron, withScheduleTrigger } from '@/lib/cron'
-import { DEFAULT_DEFINITION_PATH, pipelineEngineFields, stageEngineProblems, type PipelineEngineInput } from '@/lib/pipeline-spec'
+import { DEFAULT_DEFINITION_PATH, pipelineEngineFields, pipelineUsesTemplates, stageEngineProblems, type PipelineEngineInput } from '@/lib/pipeline-spec'
+import { expandUiPipeline } from '@/lib/template-store'
 import { stageGraphProblems } from '@/lib/stage-graph'
 import { pipelineEditProblem, usesTeams } from '@/lib/access'
 import { loadTeamRefs, loadTeams } from '@/lib/team-store'
@@ -68,10 +69,20 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     merged.schedule = schedule || undefined
     merged.triggerOn = withScheduleTrigger(merged.triggerOn, !!schedule)
   }
-  if ((merged.executionMode ?? 'native') === 'native' && body.stages !== undefined) {
-    merged.stages = normalizeStages(body.stages)
-    merged.environments = deployEnvironments(merged.stages)
-    const problems = [...stageGraphProblems(merged.stages), ...stageEngineProblems(merged.stages, merged.executor), ...deployStageProblems(merged.stages)]
+  const isNative = (merged.executionMode ?? 'native') === 'native'
+  if ('extends' in body) merged.extends = typeof body.extends === 'string' && body.extends.trim() ? body.extends.trim() : undefined
+  if (!merged.extends) merged.extendsWith = undefined
+  else if ('extendsWith' in body) {
+    merged.extendsWith = body.extendsWith && typeof body.extendsWith === 'object' && !Array.isArray(body.extendsWith) ? body.extendsWith : undefined
+  }
+  if (isNative && (body.stages !== undefined || 'extends' in body || 'extendsWith' in body)) {
+    if (body.stages !== undefined) merged.stages = normalizeStages(body.stages)
+    const templated = merged.definitionSource !== 'repo' && pipelineUsesTemplates(merged)
+    const expanded = templated ? expandUiPipeline(merged) : null
+    const resolvedStages = expanded?.ok ? expanded.stages : merged.stages
+    merged.environments = deployEnvironments(resolvedStages)
+    const problems = [...(expanded && !expanded.ok ? expanded.problems : []), ...stageGraphProblems(merged.stages),
+      ...stageEngineProblems(resolvedStages, merged.executor), ...deployStageProblems(resolvedStages)]
     if (problems.length) {
       recordAuditBestEffort(auth.id, 'pipeline.update', 'denied', `pipeline=${id};reason=invalid_deploy_target`, req)
       return NextResponse.json({ error: problems.join(' '), problems }, { status: 400 })

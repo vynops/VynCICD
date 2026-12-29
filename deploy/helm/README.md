@@ -108,6 +108,38 @@ helm rollback vyncicd <REVISION> -n vyncicd --wait
    ```
 3. `helm rollback ...` (this scales the app back to 1).
 
+## High availability (active/passive)
+
+VynCICD keeps its working set in memory and is a **single writer**, so HA is active/passive: every app pod
+campaigns for a PostgreSQL advisory lock, and only the holder hydrates from the database and serves.
+Requirements: `database.enabled=true` and storage reachable from every replica.
+
+```bash
+helm upgrade --install vyncicd deploy/helm/vyncicd \
+  --set secrets.existingSecret=vyncicd-secrets \
+  --set database.enabled=true --set database.existingSecret=vyncicd-db \
+  --set ha.enabled=true --set app.replicas=2 \
+  --set persistence.data.accessMode=ReadWriteMany --set persistence.artifacts.accessMode=ReadWriteMany
+```
+
+- `ha.enabled` sets `VYNCICD_HA=1` and `VYNCICD_INSTANCE_ID=<pod name>`. `app.replicas > 1` without it fails to render.
+- Readiness is `/api/health`. Standbys return `503 {"role":"standby"}`, so the Service only routes to the leader.
+  Liveness becomes a TCP check, so standbys are not restarted.
+- When the leader dies, its database session ends and the lock is released. A standby takes the lock,
+  hydrates fresh from PostgreSQL and becomes ready. Expect a few seconds of 503s (the retry interval is
+  `VYNCICD_HA_RETRY_MS`, default 5000 ms).
+- Fencing: if the leader loses its lock connection, or a heartbeat (`VYNCICD_HA_HEARTBEAT_MS`) finds the lock
+  gone, it stops serving and exits immediately. Kubernetes restarts it as a standby. Every storage flush also
+  checks that the lock is still held before committing.
+- Data and artifact volumes must be `ReadWriteMany`. Alternatively, set `ha.allowReadWriteOnce=true` and
+  pin all replicas to one node with `app.nodeSelector`/`app.affinity`; this protects against process
+  crashes but not node failure.
+- The strategy stays `Recreate`: a rolling update would wait forever for new pods that cannot become ready
+  while the old leader holds the lock.
+- The runner is unaffected; it talks to the Service and so always reaches the leader.
+
+See `ops/ha/README.md` for running without Kubernetes (PM2, nginx/HAProxy) and `ops/loadtest/` for load testing.
+
 ## Prerequisites and limitations
 
 - Kubernetes 1.23+, a default StorageClass (or `persistence.*.storageClass`), and Helm 3.

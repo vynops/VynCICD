@@ -3,7 +3,7 @@ import { requireRole } from '@/lib/auth'
 import { loadPipelines, savePipelines, loadRepos, loadEnvironments } from '@/lib/data-store'
 import { deployStageProblems } from '@/lib/clusters'
 import { getSettings } from '@/lib/settings-store'
-import { resolveRunDefinition, startPipelineRun } from '@/lib/pipeline-dispatch'
+import { needsDefinition, resolveRunDefinition, startPipelineRun } from '@/lib/pipeline-dispatch'
 import type { ResolvedDefinition } from '@/lib/pipeline-source'
 import { recordAuditBestEffort } from '@/lib/audit-store'
 import { deployAccessProblem, pipelineEditProblem, usesTeams } from '@/lib/access'
@@ -46,10 +46,10 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   const branch = pipeline.branch === '**' || /[*?{]/.test(pipeline.branch) ? 'main' : pipeline.branch
   const repoFullName = repo?.fullName ?? pipeline.repoFullName
   let definition: ResolvedDefinition | undefined
-  // Repository-defined pipelines are resolved first so the team, deploy and protected-environment
+  // Repository-defined and templated pipelines are resolved first so the team, deploy and protected-environment
   // checks below apply to the stages that will actually run.
   let stages = pipeline.stages
-  if (isNative && pipeline.definitionSource === 'repo') {
+  if (needsDefinition(pipeline)) {
     definition = await resolveRunDefinition(pipeline, { repoFullName, branch }, settings)
     stages = definition.ok ? definition.stages : []
   }

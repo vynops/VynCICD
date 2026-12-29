@@ -1,4 +1,14 @@
 {{- $fullname := include "vyncicd.fullname" . -}}
+{{- if .Values.ha.enabled }}
+{{- if not .Values.database.enabled }}
+{{- fail "ha.enabled requires database.enabled=true (leader election uses a PostgreSQL advisory lock)" }}
+{{- end }}
+{{- if and (not .Values.ha.allowReadWriteOnce) (or (ne .Values.persistence.data.accessMode "ReadWriteMany") (and .Values.persistence.artifacts.enabled (ne .Values.persistence.artifacts.accessMode "ReadWriteMany"))) }}
+{{- fail "ha.enabled: every replica mounts the data and artifacts volumes; set persistence.*.accessMode=ReadWriteMany, or ha.allowReadWriteOnce=true and pin all replicas to one node" }}
+{{- end }}
+{{- else if gt (int .Values.app.replicas) 1 }}
+{{- fail "app.replicas > 1 requires ha.enabled=true (storage is single-writer; standbys wait for the leader lock)" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,8 +17,9 @@ metadata:
     {{- include "vyncicd.labels" . | nindent 4 }}
     app.kubernetes.io/component: app
 spec:
-  # File-backed storage is single-writer: exactly one pod, and the old pod stops before the new one starts.
-  replicas: 1
+  # Storage is single-writer: one pod, or with ha.enabled one leader plus standbys that report not-ready
+  # (/api/health = 503) until they win the PostgreSQL leader lock. Old pods stop before new ones start.
+  replicas: {{ if .Values.ha.enabled }}{{ .Values.app.replicas }}{{ else }}1{{ end }}
   strategy:
     type: Recreate
   selector:
@@ -61,15 +72,30 @@ spec:
             {{- if .Values.database.enabled }}
             {{- include "vyncicd.databaseEnv" . | nindent 12 }}
             {{- end }}
+            {{- if .Values.ha.enabled }}
+            - name: VYNCICD_HA
+              value: "1"
+            - name: VYNCICD_INSTANCE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- end }}
             {{- with .Values.app.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
           livenessProbe:
+            {{- if .Values.ha.enabled }}
+            # Standbys answer /api/health with 503 by design; liveness only checks that the server is up.
+            tcpSocket:
+              port: http
+            {{- else }}
             httpGet:
               path: /api/health
               port: http
+            {{- end }}
             {{- toYaml .Values.app.livenessProbe | nindent 12 }}
           readinessProbe:
+            # Only the leader is ready, so the Service routes traffic to it alone.
             httpGet:
               path: /api/health
               port: http
@@ -122,4 +148,17 @@ spec:
       {{- with .Values.app.affinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
+      {{- else }}
+      {{- if .Values.ha.enabled }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "vyncicd.selectorLabels" . | nindent 20 }}
+                    app.kubernetes.io/component: app
+      {{- end }}
       {{- end }}
