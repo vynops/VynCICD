@@ -25,19 +25,16 @@ signs the exact serialized manifest bytes; file hashes authenticate the payload.
 Clients never need Git, tar, a working tree or access to a source checkout.
 Source packages require existing compatible Node/npm dependencies on the client.
 
-The manually dispatched GitHub release workflow
-(`.github/workflows/release.yml`) tests, builds, packages the checked-out
-commit, verifies the signed package/manifest, then runs `gh release create` to
-tag that commit and upload `vyncicd-release.json` and
-`vyncicd-release.json.manifest.json` as release assets. Trigger it with:
+The GitHub release workflow (`.github/workflows/release.yml`) runs when a
+release is published. It checks out the release tag, packages and signs it, and
+uploads `vyncicd-release.json` and `vyncicd-release.json.manifest.json` as
+release assets. Before publishing:
 
-```sh
-gh workflow run release.yml -f version=v1.2.3 \
-  -f compatibility="No data-format, migration or dependency changes."
-```
+- set the repository secret `VYNCICD_RELEASE_SIGNING_KEY` to the Ed25519
+  publisher private key (PEM);
+- include the line `VYNCICD_DATA_COMPATIBLE: true` in the release notes.
 
-It uses the protected `release` environment. Configure required publisher reviewers and the environment secret
-`VYNCICD_RELEASE_ED25519_PRIVATE_KEY` before using it. It does not publish on
+If either was missing, fix it and re-run the failed job. It does not publish on
 push. Distribute the corresponding public key and its fingerprint to clients
 through a separately trusted channel, **not solely alongside a downloaded
 release**. Keep the signing private key off client machines.
