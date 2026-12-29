@@ -27,6 +27,9 @@ database:
   enabled: false
   existingSecret: ""          # Secret holding the connection URL, e.g. postgres://user:pass@host:5432/vyncicd
   urlKey: VYNCICD_DATABASE_URL
+  # The app will not start on an empty database (a safeguard against a wrong URL). Set this to true
+  # for a brand-new install, or import existing data with pg-tool import first.
+  allowEmpty: false
 
 # Optional single-instance PostgreSQL inside the release (for evaluation; prefer a managed database).
 # Requires database.enabled=true and a URL pointing at <release>-vyncicd-postgresql:5432.

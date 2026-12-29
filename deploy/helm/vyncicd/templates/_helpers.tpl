@@ -64,6 +64,10 @@ app.kubernetes.io/instance: {{ .Release.Name }}
     secretKeyRef:
       name: {{ required "database.existingSecret is required when database.enabled=true" .Values.database.existingSecret }}
       key: {{ .Values.database.urlKey }}
+{{- if .Values.database.allowEmpty }}
+- name: VYNCICD_DATABASE_ALLOW_EMPTY
+  value: "1"
+{{- end }}
 {{- end }}
 {{- end -}}
 

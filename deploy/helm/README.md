@@ -41,6 +41,8 @@ kubectl -n vyncicd create secret generic vyncicd-db \
   --from-literal=VYNCICD_DATABASE_URL='postgres://vyncicd:...@db.example.com:5432/vyncicd'
 ```
 
+When you use PostgreSQL, the app will not start on an empty database. For a brand-new install, set `database.allowEmpty=true`. To move existing file data in, run `pg-tool.mjs import` first instead.
+
 Keep a copy of `VYNCICD_ENCRYPTION_KEY` somewhere safe. Without it, the encrypted vault cannot be read.
 
 When registering clusters in VynCICD, use the mounted path as the kubeconfig path, e.g. `/etc/vyncicd/kubeconfigs/prod`.
