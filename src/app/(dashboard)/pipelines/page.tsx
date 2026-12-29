@@ -5,9 +5,10 @@ import { Suspense, useEffect, useState } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { GitBranch, Play, ToggleLeft, ToggleRight, Plus, ChevronRight, X, Trash2, Pencil } from 'lucide-react'
 import { timeAgo, cn } from '@/lib/utils'
-import { fetchList } from '@/lib/fetch-json'
+import { fetchJson, fetchList } from '@/lib/fetch-json'
 import type { Pipeline, Repository, PipelineStage } from '@/lib/data-store'
 import type { Environment } from '@/lib/data-store'
+import type { PipelineTarget } from '@/lib/pipeline-target'
 
 const STAGE_TYPES = ['run', 'test', 'build', 'scan', 'deploy', 'notify'] as const
 
@@ -41,6 +42,70 @@ export function pipelineRunHref(pipelineId: string, runId?: string) {
 
 export function pipelinePageFilters(search: { get(name: string): string | null }) {
   return { repoId: search.get('repoId'), pipelineId: search.get('pipelineId') }
+}
+
+function TargetRow({ label, value, href }: { label: string; value?: string; href?: string }) {
+  return (
+    <div className="bg-slate-900/50 rounded-lg p-3 min-w-0">
+      <div className="text-[10px] text-slate-500 mb-1">{label}</div>
+      {href
+        ? <a href={href} target="_blank" rel="noopener noreferrer" className="block text-xs text-emerald-400 hover:text-emerald-300 underline font-mono truncate">{value || href}</a>
+        : <div className="text-xs text-white font-mono truncate">{value || '—'}</div>}
+    </div>
+  )
+}
+
+function DeployTargetPanel({ pipelineId }: { pipelineId: string }) {
+  const { data, error, isLoading } = useSWR<PipelineTarget>(`/api/pipelines/${pipelineId}/target`, (u: string) => fetchJson<PipelineTarget>(u))
+  return (
+    <div className="mb-5">
+      <div className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-3">Deploy target</div>
+      {isLoading && <div className="text-xs text-slate-500">Resolving…</div>}
+      {error && <div className="text-xs text-amber-400">Deploy target could not be loaded.</div>}
+      {data?.mode === 'native' && (
+        data.stages.length === 0
+          ? <div className="text-xs text-slate-500">No deploy stage — this pipeline does not deploy.</div>
+          : <div className="space-y-2">
+              {data.stages.map(s => (
+                <div key={s.stage} className="bg-slate-900/50 rounded-lg p-3 text-xs">
+                  <span className="text-white font-medium">{s.stage}</span>
+                  {s.ok
+                    ? <span className="text-slate-300"> → <span className="text-emerald-400">{s.environment}</span>{s.protected ? ' (protected)' : ''} ⎈ <span className="text-cyan-400">{s.cluster}</span> <span className="text-slate-500">· namespace from manifest</span></span>
+                    : <span className="text-amber-400"> — {s.problem}</span>}
+                </div>
+              ))}
+            </div>
+      )}
+      {data?.mode === 'argocd' && (
+        <>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            <TargetRow label="Argo CD application" value={data.application} />
+            <TargetRow label="Project" value={data.project} />
+            {data.ok && <>
+              <TargetRow label="Destination cluster" value={data.destination?.inCluster ? `in-cluster (${data.destination?.server ?? data.destination?.name})` : data.destination?.server ?? data.destination?.name} />
+              <TargetRow label="Namespace" value={data.destination?.namespace} />
+              <TargetRow label="Source" value={[data.source?.repoURL, data.source?.path].filter(Boolean).join(' · ')} />
+              <TargetRow label="Revision · sync · health" value={[data.source?.targetRevision, data.sync, data.health].filter(Boolean).join(' · ')} />
+            </>}
+          </div>
+          <p className={cn('mt-2 text-[10px]', data.ok ? 'text-slate-500' : 'text-amber-400')}>
+            {data.ok ? 'Read live from Argo CD. Change the target in the Argo CD Application, not in VynCICD.' : data.error}
+          </p>
+        </>
+      )}
+      {data?.mode === 'jenkinsfile' && (
+        <>
+          <div className="grid grid-cols-2 gap-3">
+            <TargetRow label="Jenkins job" value={data.job} href={data.jobUrl} />
+            <TargetRow label="Jenkinsfile" value={data.jenkinsfilePath} href={data.jenkinsfileUrl} />
+          </div>
+          <p className={cn('mt-2 text-[10px]', data.jobError ? 'text-amber-400' : 'text-slate-500')}>
+            {data.jobError ? `Jenkins job link unavailable: ${data.jobError}` : 'The Jenkinsfile and its Jenkins credentials decide the cluster and namespace; VynCICD does not control them.'}
+          </p>
+        </>
+      )}
+    </div>
+  )
 }
 
 function PipelinesPageContent() {
@@ -384,7 +449,6 @@ function PipelinesPageContent() {
                         <div className="font-medium text-white">{stage.name}</div>
                         <div className="text-[10px] text-slate-500 capitalize">{stage.type}</div>
                         {stage.environment && <div className="text-[10px] text-emerald-400">→ {stage.environment}</div>}
-                        {stage.clusterName && <div className="text-[10px] text-cyan-400">⎈ {stage.clusterName}</div>}
                       </div>
                       {i < selected.stages.length - 1 && <ChevronRight className="w-3 h-3 text-slate-600" />}
                     </div>
@@ -398,6 +462,8 @@ function PipelinesPageContent() {
                   <div className="bg-slate-900/50 rounded-lg p-3"><div className="text-[10px] text-slate-500 mb-1">Jenkinsfile</div><div className="text-xs text-white font-mono truncate">{selected.jenkinsfilePath ?? 'Jenkinsfile'}</div></div>
                 </div>
               )}
+
+              <DeployTargetPanel pipelineId={selected.id} />
 
               {/* Config */}
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">

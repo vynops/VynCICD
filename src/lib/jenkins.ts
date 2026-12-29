@@ -69,8 +69,20 @@ export async function testJenkinsConnection() {
   }
 }
 
+function jobPath(job: string) {
+  return job.split('/').map(encodeURIComponent).join('/').replace(/%2F/g, '/')
+}
+
+/** Browser URL of a job as reported by Jenkins (uses Jenkins' own public "Jenkins URL"). */
+export async function getJenkinsJobUrl(job: string) {
+  const response = await request(`/job/${jobPath(job)}/api/json?tree=url`)
+  const data = await response.json() as { url?: string }
+  if (!data.url) throw new Error('Jenkins did not return a job URL.')
+  return data.url
+}
+
 export async function triggerJenkinsJob(job: string, parameters: Record<string, string>) {
-  const encodedJob = job.split('/').map(encodeURIComponent).join('/').replace(/%2F/g, '/')
+  const encodedJob = jobPath(job)
   const entries = Object.entries(parameters).filter(([, value]) => value !== '')
   const query = new URLSearchParams(entries)
   const endpoint = entries.length > 0

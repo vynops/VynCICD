@@ -4,7 +4,11 @@ import http from 'node:http'
 
 export interface ArgoApplicationStatus {
   metadata?: { name?: string }
-  spec?: { destination?: { namespace?: string } }
+  spec?: {
+    project?: string
+    destination?: { server?: string; name?: string; namespace?: string }
+    source?: { repoURL?: string; path?: string; targetRevision?: string }
+  }
   status?: {
     sync?: { status?: string; revision?: string }
     health?: { status?: string; message?: string }

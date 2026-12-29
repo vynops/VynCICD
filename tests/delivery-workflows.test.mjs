@@ -540,3 +540,43 @@ test('runner deploy stage uses the environment cluster and never forces a namesp
   assert.equal(calls[0].env.KUBECONFIG, '/k/deployer.yaml')
   assert.equal(fs.readFileSync(path.join(workDir, 'deploy.yaml'), 'utf8'), 'image: img:1')
 })
+
+test('pipeline deploy target resolves native environments and reads Argo CD/Jenkins targets', async () => {
+  const envs = [{ name: 'staging', clusterName: 'k3d-cicd', protected: true }]
+  const { describePipelineTarget, repoFileUrl } = loadRoute('src/lib/pipeline-target.ts', {
+    '@/lib/data-store': { loadClusters: () => [readyCluster], loadEnvironments: () => envs, loadPipelines: () => [] },
+  })
+  const deps = {
+    getArgoApplication: async () => ({
+      spec: { project: 'p', destination: { server: 'https://kubernetes.default.svc', namespace: 'web' }, source: { repoURL: 'http://g/r.git', path: 'k8s' } },
+      status: { sync: { status: 'Synced' }, health: { status: 'Healthy' } },
+    }),
+    getJenkinsJobUrl: async () => { throw new Error('down') },
+  }
+
+  // Native: the stale per-stage clusterName is ignored; the environment's cluster is reported.
+  const native = await describePipelineTarget({ stages: [
+    { name: 'build', type: 'build' },
+    { name: 'deploy', type: 'deploy', environment: 'staging', clusterName: 'k3d-prod' },
+    { name: 'deploy-x', type: 'deploy', environment: 'gone' },
+  ] }, deps)
+  assert.equal(native.mode, 'native')
+  assert.deepEqual(native.stages[0], { stage: 'deploy', environment: 'staging', cluster: 'k3d-cicd', protected: true, ok: true })
+  assert.equal(native.stages[1].ok, false)
+  assert.match(native.stages[1].problem, /does not exist/)
+
+  const argo = await describePipelineTarget({ executionMode: 'argocd', argoCdApplication: 'app', stages: [] }, deps)
+  assert.equal(argo.ok, true)
+  assert.equal(argo.destination.inCluster, true)
+  assert.equal(argo.destination.namespace, 'web')
+  const argoDown = await describePipelineTarget({ executionMode: 'argocd', argoCdApplication: 'app', stages: [] }, { ...deps, getArgoApplication: async () => { throw new Error('HTTP 403') } })
+  assert.equal(argoDown.ok, false)
+  assert.match(argoDown.error, /403/)
+
+  const repo = { provider: 'gitea', fullName: 'lab/api', defaultBranch: 'main', cloneUrl: 'http://g:3300/lab/api.git' }
+  const jenkins = await describePipelineTarget({ executionMode: 'jenkinsfile', jenkinsJob: 'j', branch: '**', stages: [] }, { ...deps, repo })
+  assert.equal(jenkins.jenkinsfileUrl, 'http://g:3300/lab/api/src/branch/main/Jenkinsfile')
+  assert.match(jenkins.jobError, /down/)
+  assert.equal(repoFileUrl({ provider: 'github', fullName: 'o/r', defaultBranch: 'main' }, 'dev', 'ci/Jenkinsfile'), 'https://github.com/o/r/blob/dev/ci/Jenkinsfile')
+  assert.equal(repoFileUrl({ provider: 'gitea', fullName: 'o/r' }, 'main', 'Jenkinsfile'), undefined)
+})
