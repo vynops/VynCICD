@@ -326,6 +326,36 @@ export function addDeployment(data: Omit<Deployment, 'id'>): Deployment {
 export function loadScans(): SecurityScan[] { return load('scans.json', []) }
 export function saveScans(s: SecurityScan[]) { save('scans.json', s) }
 
+// ─── Runners & artifacts (pipeline engine) ───────────────────────────────────
+export interface RunnerInfo {
+  id: string
+  hostname: string
+  labels: string[]
+  version?: string
+  capacity: number
+  running: number
+  lastSeen: string
+  registeredAt: string
+}
+export function loadRunnerRecords(): RunnerInfo[] { return load('runners.json', []) }
+export function saveRunnerRecords(r: RunnerInfo[]) { save('runners.json', r) }
+
+export interface ArtifactRecord {
+  id: string
+  runId: string
+  stage: string
+  name: string
+  kind: 'artifact' | 'junit'
+  size: number
+  sha256: string
+  createdAt: string
+  expiresAt: string
+  /** Path relative to the artifact directory: `<runId>/<id>.bin`. */
+  file: string
+}
+export function loadArtifactRecords(): ArtifactRecord[] { return load('artifacts.json', []) }
+export function saveArtifactRecords(a: ArtifactRecord[]) { save('artifacts.json', a) }
+
 // ─── Demo purge ───────────────────────────────────────────────────────────────
 // Called automatically when the first real (non-demo) repo is connected.
 // Strips all _demo: true records from every data file so the UI shows only

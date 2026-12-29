@@ -8,6 +8,7 @@ import { CheckCircle, XCircle, Clock, RefreshCw, ChevronDown, ChevronRight, Down
 import { timeAgo, duration, cn, exportCsv } from '@/lib/utils'
 import type { PipelineRun, StageRun } from '@/lib/data-store'
 import { fetchJson, fetchList } from '@/lib/fetch-json'
+import { RunArtifacts, StageGraph, StageTestReport } from '@/components/RunEngineDetails'
 
 
 const STATUS_COLOR: Record<string, string> = {
@@ -86,10 +87,12 @@ function StageDetail({ stage }: { stage: StageRun }) {
         <span className={cn('text-[10px] font-bold px-1.5 py-0.5 rounded border capitalize', STATUS_COLOR[stage.status])}>{stage.status}</span>
         {stage.durationMs ? <span className="text-[10px] text-slate-500 w-12 text-right">{duration(stage.durationMs)}</span> : null}
         {stage.retries > 0 && <span className="text-[10px] text-yellow-400">↺{stage.retries}</span>}
+        {stage.testReport && <span className={cn('text-[10px]', stage.testReport.failed ? 'text-red-400' : 'text-emerald-400')}>{stage.testReport.passed}/{stage.testReport.tests} tests</span>}
         {open ? <ChevronDown className="w-3 h-3 text-slate-500" /> : <ChevronRight className="w-3 h-3 text-slate-500" />}
       </button>
       {open && (
         <div className="bg-slate-950/80 border-t border-slate-800/40 p-3">
+          <StageTestReport stage={stage} />
           {stage.logs.length === 0 && <p className="text-xs text-slate-500">No stage logs recorded.</p>}
           {stage.logs.map((log, i) => (
             <div key={i} className="text-[11px] font-mono text-slate-400 leading-relaxed">{log}</div>
@@ -162,6 +165,15 @@ function RunDetail({ run, onChanged }: { run: PipelineRun; onChanged?: () => voi
         <div className="mb-4 p-3 rounded-lg bg-red-500/10 border border-red-500/20 text-xs text-red-400">{run.error}</div>
       )}
       <ApprovalPanel run={run} onDecided={onChanged} />
+      {(run.claimedBy || run.runsOn?.length || run.definitionSource === 'repo') && (
+        <div className="mb-4 text-[11px] text-slate-500 flex flex-wrap gap-x-4 gap-y-1">
+          {run.definitionSource === 'repo' && <span>Definition: <span className="font-mono text-slate-300">{run.definitionPath ?? '.vyncicd.yml'}</span> from the repository</span>}
+          {run.runsOn?.length ? <span>Runs on: <span className="font-mono text-slate-300">{run.runsOn.join(', ')}</span></span> : null}
+          {run.claimedBy && <span>Runner: <span className="font-mono text-slate-300">{run.claimedBy}</span></span>}
+        </div>
+      )}
+      {!external && <StageGraph run={run} />}
+      {!external && <RunArtifacts run={run} />}
       {run.executionMode === 'jenkinsfile' && (
         <div className="mb-4 p-3 rounded-lg bg-blue-500/10 border border-blue-500/20 text-xs text-blue-300">
           Jenkinsfile pipeline{run.jenkinsBuildNumber != null ? ` · build #${run.jenkinsBuildNumber}` : ''}

@@ -10,6 +10,7 @@ import type { Pipeline, Repository, PipelineStage } from '@/lib/data-store'
 import type { Environment } from '@/lib/data-store'
 import type { PipelineTarget } from '@/lib/pipeline-target'
 import SecretsPanel from '@/components/SecretsPanel'
+import { EMPTY_ENGINE_FORM, PipelineDefinitionFields, type EngineFormState } from '@/components/PipelineDefinitionFields'
 
 const STAGE_TYPES = ['run', 'test', 'build', 'scan', 'deploy', 'notify'] as const
 
@@ -160,9 +161,22 @@ function PipelinesPageContent() {
   ])
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const [engine, setEngine] = useState<EngineFormState>(EMPTY_ENGINE_FORM)
+  const fromRepo = form.executionMode === 'native' && engine.definitionSource === 'repo'
+
+  function engineBody() {
+    if (form.executionMode !== 'native') return {}
+    return {
+      definitionSource: engine.definitionSource,
+      definitionPath: engine.definitionPath.trim(),
+      runsOn: engine.runsOn.split(',').map(l => l.trim()).filter(Boolean),
+      executor: engine.executor,
+    }
+  }
 
   function openModal() {
     setEditingId(null)
+    setEngine(EMPTY_ENGINE_FORM)
     setForm({ name: '', repoId: repos[0]?.id ?? '', branch: 'main', schedule: '', executionMode: 'native', jenkinsJob: '', jenkinsfilePath: 'Jenkinsfile', jenkinsParameters: '', argoCdApplication: '', argoCdProject: 'vyncicd-test' })
     setStages([
       { ...STAGE_DEFAULTS.lint } as PipelineStage,
@@ -188,7 +202,7 @@ function PipelinesPageContent() {
   }
 
   function deployStageError(): string | null {
-    if (form.executionMode !== 'native') return null
+    if (form.executionMode !== 'native' || engine.definitionSource === 'repo') return null
     for (const s of stages.filter(st => st.type === 'deploy')) {
       const env = environments.find(e => e.name === s.environment)
       if (!s.environment) return `Deploy stage "${s.name || 'unnamed'}" must target an environment.`
@@ -205,8 +219,8 @@ function PipelinesPageContent() {
       setError('Name, repository and branch are required.')
       return
     }
-    if (form.executionMode === 'native' && stages.length === 0) { setError('Add at least one stage.'); return }
-    if (form.executionMode === 'native') for (const s of stages) {
+    if (form.executionMode === 'native' && !fromRepo && stages.length === 0) { setError('Add at least one stage.'); return }
+    if (form.executionMode === 'native' && !fromRepo) for (const s of stages) {
       if (!s.name.trim()) { setError('All stages must have a name.'); return }
     }
     if (form.executionMode === 'jenkinsfile' && !form.jenkinsJob.trim()) { setError('Jenkins job is required.'); return }
@@ -226,10 +240,11 @@ function PipelinesPageContent() {
           jenkinsJob: form.executionMode === 'jenkinsfile' ? form.jenkinsJob.trim() : undefined,
           jenkinsfilePath: form.executionMode === 'jenkinsfile' ? form.jenkinsfilePath.trim() || 'Jenkinsfile' : undefined,
           jenkinsParameters: form.executionMode === 'jenkinsfile' ? Object.fromEntries(form.jenkinsParameters.split('\n').map(line => line.split('=').map(v => v.trim())).filter(pair => pair.length === 2 && pair[0])) : undefined,
-          stages: form.executionMode === 'native' ? stages : [],
+          stages: form.executionMode === 'native' ? stages.map(st => st.dependsOn ? { ...st, dependsOn: st.dependsOn.filter(Boolean) } : st) : [],
           argoCdApplication: form.executionMode === 'argocd' ? form.argoCdApplication.trim() : undefined,
           argoCdProject: form.executionMode === 'argocd' ? form.argoCdProject.trim() : undefined,
           environments: stages.filter(s => s.environment).map(s => s.environment!),
+          ...engineBody(),
         }),
       })
       if (!res.ok) { const d = await res.json(); setError(d.error ?? 'Failed to create pipeline'); return }
@@ -246,6 +261,7 @@ function PipelinesPageContent() {
     setEditingId(p.id)
     setForm({ name: p.name, repoId: p.repoId, branch: p.branch, schedule: p.schedule ?? '', executionMode: p.executionMode ?? 'native', jenkinsJob: p.jenkinsJob ?? '', jenkinsfilePath: p.jenkinsfilePath ?? 'Jenkinsfile', jenkinsParameters: Object.entries(p.jenkinsParameters ?? {}).map(([key, value]) => `${key}=${value}`).join('\n'), argoCdApplication: p.argoCdApplication ?? '', argoCdProject: p.argoCdProject ?? 'vyncicd-test' })
     setStages(p.stages.map(s => ({ ...s })))
+    setEngine({ definitionSource: p.definitionSource === 'repo' ? 'repo' : 'ui', definitionPath: p.definitionPath ?? EMPTY_ENGINE_FORM.definitionPath, runsOn: (p.runsOn ?? []).join(', '), executor: p.executor ?? '' })
     setError('')
     setShowModal(true)
   }
@@ -257,8 +273,8 @@ function PipelinesPageContent() {
       setError('Name, repository and branch are required.')
       return
     }
-    if (form.executionMode === 'native' && stages.length === 0) { setError('Add at least one stage.'); return }
-    if (form.executionMode === 'native') for (const s of stages) {
+    if (form.executionMode === 'native' && !fromRepo && stages.length === 0) { setError('Add at least one stage.'); return }
+    if (form.executionMode === 'native' && !fromRepo) for (const s of stages) {
       if (!s.name.trim()) { setError('All stages must have a name.'); return }
     }
     if (form.executionMode === 'jenkinsfile' && !form.jenkinsJob.trim()) { setError('Jenkins job is required.'); return }
@@ -277,10 +293,11 @@ function PipelinesPageContent() {
           jenkinsJob: form.executionMode === 'jenkinsfile' ? form.jenkinsJob.trim() : undefined,
           jenkinsfilePath: form.executionMode === 'jenkinsfile' ? form.jenkinsfilePath.trim() || 'Jenkinsfile' : undefined,
           jenkinsParameters: form.executionMode === 'jenkinsfile' ? Object.fromEntries(form.jenkinsParameters.split('\n').map(line => line.split('=').map(v => v.trim())).filter(pair => pair.length === 2 && pair[0])) : undefined,
-          stages: form.executionMode === 'native' ? stages : [],
+          stages: form.executionMode === 'native' ? stages.map(st => st.dependsOn ? { ...st, dependsOn: st.dependsOn.filter(Boolean) } : st) : [],
           argoCdApplication: form.executionMode === 'argocd' ? form.argoCdApplication.trim() : undefined,
           argoCdProject: form.executionMode === 'argocd' ? form.argoCdProject.trim() : undefined,
           environments: stages.filter(s => s.environment).map(s => s.environment!),
+          ...engineBody(),
         }),
       })
       if (!res.ok) { const d = await res.json(); setError(d.error ?? 'Failed to save'); return }
@@ -450,7 +467,15 @@ function PipelinesPageContent() {
               </div>
 
               {/* Stages */}
-              {selected.executionMode !== 'jenkinsfile' && <div className="mb-5">
+              {selected.executionMode !== 'jenkinsfile' && selected.definitionSource === 'repo' && (
+                <div className="mb-3 text-[11px] text-slate-400">
+                  Stages are defined in <span className="font-mono text-emerald-300">{selected.definitionPath ?? '.vyncicd.yml'}</span> in the repository and resolved at each run.
+                </div>
+              )}
+              {selected.runsOn?.length ? (
+                <div className="mb-3 text-[11px] text-slate-400">Runs on runners labelled <span className="font-mono text-slate-200">{selected.runsOn.join(', ')}</span>{selected.executor === 'kubernetes' ? ' · Kubernetes build pods' : ''}</div>
+              ) : selected.executor === 'kubernetes' ? <div className="mb-3 text-[11px] text-slate-400">Runs as Kubernetes build pods</div> : null}
+              {selected.executionMode !== 'jenkinsfile' && selected.definitionSource !== 'repo' && <div className="mb-5">
                 <div className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-3">Stages</div>
                 <div className="flex flex-wrap gap-2 items-center">
                   {selected.stages.map((stage, i) => (
@@ -592,8 +617,12 @@ function PipelinesPageContent() {
                 )}
               </div>
 
+              {form.executionMode === 'native' && (
+                <PipelineDefinitionFields value={engine} onChange={setEngine} repoId={form.repoId} branch={form.branch} />
+              )}
+
               {/* Stages */}
-              {form.executionMode === 'native' && <div>
+              {form.executionMode === 'native' && !fromRepo && <div>
                 <div className="flex items-center justify-between mb-2">
                   <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Stages</span>
                   <button onClick={addStage} className="text-[11px] text-emerald-400 hover:text-emerald-300 flex items-center gap-1">
@@ -675,6 +704,16 @@ function PipelinesPageContent() {
                         </div>
                         )
                       })()}
+
+                      <input
+                        className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-[11px] text-slate-300 placeholder-slate-600 focus:outline-none focus:border-emerald-500"
+                        placeholder="needs (optional, comma separated stage names; any value switches the pipeline to parallel DAG mode)"
+                        value={(stage.dependsOn ?? []).join(', ')}
+                        onChange={e => {
+                          const raw = e.target.value
+                          updateStage(i, { dependsOn: raw.trim() ? raw.split(',').map(v => v.trim()) : undefined })
+                        }}
+                      />
                     </div>
                   ))}
                 </div>

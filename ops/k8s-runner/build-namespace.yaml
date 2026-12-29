@@ -1,0 +1,112 @@
+# Build namespace for the VynCICD Kubernetes executor.
+#
+# Apply once per cluster:   kubectl apply -f ops/k8s-runner/build-namespace.yaml
+# Then create a kubeconfig for the "vyncicd-runner" ServiceAccount (see README.md) and point the runner's
+# RUNNER_K8S_KUBECONFIG at it. The runner can only manage pods, pod logs and secrets in this namespace.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vyncicd-builds
+  labels:
+    app.kubernetes.io/managed-by: vyncicd
+    # Build pods run untrusted repository code; enforce the baseline Pod Security Standard.
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/warn: restricted
+---
+# Identity the runner uses to talk to the cluster (build pods themselves get no API token).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vyncicd-runner
+  namespace: vyncicd-builds
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: vyncicd-runner-token
+  namespace: vyncicd-builds
+  annotations:
+    kubernetes.io/service-account.name: vyncicd-runner
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vyncicd-runner
+  namespace: vyncicd-builds
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "secrets"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vyncicd-runner
+  namespace: vyncicd-builds
+subjects:
+  - kind: ServiceAccount
+    name: vyncicd-runner
+    namespace: vyncicd-builds
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vyncicd-runner
+---
+# Caps the whole namespace so runaway builds cannot starve the cluster. Adjust to your capacity.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: vyncicd-builds-quota
+  namespace: vyncicd-builds
+spec:
+  hard:
+    pods: "20"
+    requests.cpu: "8"
+    requests.memory: 16Gi
+    limits.cpu: "16"
+    limits.memory: 32Gi
+    secrets: "60"
+    requests.ephemeral-storage: 40Gi
+    limits.ephemeral-storage: 80Gi
+---
+# Defaults/maximums for any container that does not set them.
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: vyncicd-builds-limits
+  namespace: vyncicd-builds
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: "2"
+        memory: 4Gi
+        ephemeral-storage: 8Gi
+      defaultRequest:
+        cpu: 250m
+        memory: 512Mi
+        ephemeral-storage: 1Gi
+      max:
+        cpu: "4"
+        memory: 8Gi
+        ephemeral-storage: 20Gi
+---
+# Nothing may connect to build pods. Egress stays open because the init container must reach your git
+# server (often on a private network) and builds need package registries; tighten it for your network
+# (see README.md). Requires a CNI that enforces NetworkPolicy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vyncicd-builds-deny-ingress
+  namespace: vyncicd-builds
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/managed-by: vyncicd
+  policyTypes: ["Ingress"]
+  ingress: []
