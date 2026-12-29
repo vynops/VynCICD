@@ -49,16 +49,19 @@ export function gateSatisfied(stage: StageRun, trigger: PipelineRun['trigger'], 
   return stage.approval?.status === 'approved' || approvalReason(stage, trigger, envs) === null
 }
 
+/** Stage counts as done for later stages. Deploys skipped on fork pull request runs never ran, so their gate does not apply. */
+function stageClear(run: PipelineRun, s: StageRun, envs: Environment[]): boolean {
+  if (s.status === 'skipped' && run.untrusted === true && s.type === 'deploy') return true
+  return (s.status === 'success' || s.status === 'skipped') && gateSatisfied(s, run.trigger, envs)
+}
+
 /** Every stage before `idx` finished cleanly and passed its gate, so stage `idx` may start.
  *  On DAG runs (stages carry `dependsOn`) this applies to the stage's transitive dependencies instead. */
 export function earlierStagesClear(run: PipelineRun, idx: number, envs: Environment[]): boolean {
   if (isDagStages(run.stages)) {
-    return transitiveDependencyIndices(run.stages, idx).every(i => {
-      const s = run.stages[i]
-      return !!s && (s.status === 'success' || s.status === 'skipped') && gateSatisfied(s, run.trigger, envs)
-    })
+    return transitiveDependencyIndices(run.stages, idx).every(i => !!run.stages[i] && stageClear(run, run.stages[i], envs))
   }
-  return run.stages.slice(0, idx).every(s => (s.status === 'success' || s.status === 'skipped') && gateSatisfied(s, run.trigger, envs))
+  return run.stages.slice(0, idx).every(s => stageClear(run, s, envs))
 }
 
 /** DAG rules: independent branches keep running while another branch waits for approval; a stage

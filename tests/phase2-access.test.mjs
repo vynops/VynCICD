@@ -344,6 +344,18 @@ test('approver teams extend the explicit approver list for gated stages', () => 
   assert.deepEqual(approvals.stageApprovers(stage, envs), ['lead@x.io'], 'without team refs the old behaviour holds')
 })
 
+test('a deploy skipped on a fork pull request run does not block later stages behind its gate', () => {
+  const approvals = load('src/lib/approvals.ts')
+  const envs = [{ name: 'prod', requiresApproval: true, approvers: ['lead@x.io'] }]
+  const stages = [
+    { name: 'build', type: 'build', status: 'success' },
+    { name: 'deploy', type: 'deploy', environment: 'prod', status: 'skipped' },
+    { name: 'e2e', type: 'test', status: 'pending' },
+  ]
+  assert.equal(approvals.earlierStagesClear({ trigger: 'pull_request', untrusted: true, stages }, 2, envs), true)
+  assert.equal(approvals.earlierStagesClear({ trigger: 'pull_request', stages }, 2, envs), false, 'trusted runs keep the gate')
+})
+
 function triggerRoute(user, pipeline, environments, teams) {
   const runs = []
   const route = load('src/app/api/pipelines/[id]/trigger/route.ts', {
@@ -523,6 +535,10 @@ test('account resolution never takes over another identity and respects linking/
   assert.equal(oidc.resolveOidcAccount(identity, [local], opts).reason, 'local_account_exists')
   assert.equal(oidc.resolveOidcAccount(identity, [local], { ...opts, oidcLinkByEmail: true }).action, 'link')
   assert.equal(oidc.resolveOidcAccount({ ...identity, emailVerified: false }, [local], { ...opts, oidcLinkByEmail: true }).reason, 'email_unverified')
+  assert.equal(oidc.resolveOidcAccount({ ...identity, emailVerified: null }, [local], { ...opts, oidcLinkByEmail: true }).reason, 'email_unverified',
+    'linking needs an explicitly verified email')
+  assert.equal(oidc.extractIdentity({ sub: 's', upn: 'a@b.io', email_verified: true }, {}, 'groups').emailVerified, null,
+    'email_verified never vouches for a UPN fallback')
   const boundElsewhere = { ...local, authProvider: 'oidc', externalId: 'sub-OTHER' }
   assert.equal(oidc.resolveOidcAccount(identity, [boundElsewhere], { ...opts, oidcLinkByEmail: true }).reason, 'identity_mismatch')
   const bound = { ...local, authProvider: 'oidc', externalId: 'sub-1', email: 'renamed@example.com' }

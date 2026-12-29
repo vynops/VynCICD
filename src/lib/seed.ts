@@ -26,6 +26,8 @@ function ago(minutes: number): string {
 
 export function seedIfEmpty(): void {
   if (written('repos.json')) return  // already seeded
+  // Never overwrite real data that happens to have no repositories.
+  if (['pipelines.json', 'runs.json', 'environments.json', 'deployments.json'].some(written)) return
 
   // ─── Repos ────────────────────────────────────────────────────────────────
   const repos: Repository[] = [

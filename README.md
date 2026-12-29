@@ -681,6 +681,10 @@ commits) and Bitbucket `pullrequest:created`/`updated`. The run uses the source
 branch and head SHA, so the commit status appears on the PR. Pull requests from
 forks are **untrusted**: they get no vault variables, deploy stages are skipped,
 and Jenkins/Argo CD pipelines are not started. Bitbucket fork PRs are ignored.
+Their run/test/build stages execute in an isolated Kubernetes build pod when the
+runner has `RUNNER_K8S_ENABLED=true`; otherwise they fail, because on the host
+they could read the runner's own credentials. `RUNNER_ALLOW_UNTRUSTED_HOST=true`
+overrides this (unsafe). Fork runs may read the build cache but never write it.
 Branch deletions never trigger. Tag pushes trigger only pipelines that include
 the **Tag** trigger.
 

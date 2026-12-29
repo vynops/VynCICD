@@ -15,5 +15,6 @@ export function giteaCloneSource(settings, env, repoFullName) {
     if (!token) return String(text)
     return String(text).split(encodeURIComponent(token)).join('***').split(token).join('***')
   }
-  return { url, redact }
+  // Token-free URL for the checkout's stored remote, so build commands cannot read the token from .git/config.
+  return { url, publicUrl: `${baseUrl}/${repoFullName}.git`, redact }
 }

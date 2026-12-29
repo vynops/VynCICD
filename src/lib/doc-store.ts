@@ -72,13 +72,17 @@ export function databaseEnabled(): boolean {
 
 const hash = (json: string) => crypto.createHash('sha1').update(json).digest('hex')
 
+/** Marker row for an empty array (same as pg-tool), so "emptied" and "never written" stay distinct. */
+const EMPTY_ROW_ID = '~empty'
+
 /** Same id rules as ops/postgres/pg-tool.mjs: objects are one row `_`; array items use `id`, else `#position`. */
 export function toRows(value: unknown): Row[] {
   if (!Array.isArray(value)) return [{ id: '_', position: 0, json: JSON.stringify(value) }]
+  if (!value.length) return [{ id: EMPTY_ROW_ID, position: 0, json: '[]' }]
   const seen = new Set<string>()
   return value.map((doc, position) => {
     const candidate = doc && typeof doc === 'object' && typeof (doc as { id?: unknown }).id === 'string' ? (doc as { id: string }).id : ''
-    const id = candidate && !seen.has(candidate) ? candidate : `#${position}`
+    const id = candidate && !candidate.startsWith('~') && !seen.has(candidate) ? candidate : `#${position}`
     seen.add(id)
     return { id, position, json: JSON.stringify(doc ?? null) }
   })
@@ -86,6 +90,7 @@ export function toRows(value: unknown): Row[] {
 
 export function fromRows(rows: { id: string; position: number; doc: unknown }[]): unknown {
   if (rows.length === 1 && rows[0].id === '_') return rows[0].doc
+  if (rows.length === 1 && rows[0].id === EMPTY_ROW_ID) return []
   return [...rows].sort((a, b) => a.position - b.position).map(r => r.doc)
 }
 

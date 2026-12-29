@@ -77,8 +77,7 @@ export const CLONE_SCRIPT = [
   'set -eu',
   `cd ${WORKSPACE_PATH}`,
   'git init -q .',
-  `git remote add origin "$${GIT_URL_KEY}"`,
-  'git fetch -q --depth=1 origin "$VYNCICD_GIT_REF"',
+  `git fetch -q --depth=1 "$${GIT_URL_KEY}" "$VYNCICD_GIT_REF"`,
   'git checkout -q --detach FETCH_HEAD',
   'echo "[clone] checked out $(git rev-parse HEAD)"',
 ].join('\n')

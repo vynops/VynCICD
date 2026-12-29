@@ -41,10 +41,14 @@ export function stableStringify(value) {
   return JSON.stringify(value)
 }
 
+/** Marker row for an empty array, so an emptied collection is not mistaken for one that was never written. */
+export const EMPTY_ROW_ID = '~empty'
+
 function rowsFor(docs) {
+  if (!docs.length) return [{ id: EMPTY_ROW_ID, position: 0, doc: [] }]
   const seen = new Set()
   return docs.map((doc, position) => {
-    let id = doc && typeof doc === 'object' && typeof doc.id === 'string' && doc.id ? doc.id : `#${position}`
+    let id = doc && typeof doc === 'object' && typeof doc.id === 'string' && doc.id && !doc.id.startsWith('~') ? doc.id : `#${position}`
     if (seen.has(id)) id = `#${position}`
     seen.add(id)
     return { id, position, doc }
@@ -136,12 +140,14 @@ export async function exportData(client, outDir) {
     if (!/^[A-Za-z0-9._-]+$/.test(collection)) throw new Error(`Refusing unsafe collection name: ${collection}`)
     list.sort((a, b) => a.position - b.position)
     const isObject = list.length === 1 && list[0].id === '_'
+    const isEmpty = list.length === 1 && list[0].id === EMPTY_ROW_ID
+    const docs = isEmpty ? [] : list.map(r => r.doc)
     const file = path.join(outDir, `${collection}${JSONL_COLLECTIONS.has(collection) ? '.jsonl' : '.json'}`)
     const text = JSONL_COLLECTIONS.has(collection)
-      ? list.map(r => JSON.stringify(r.doc)).join('\n') + '\n'
-      : JSON.stringify(isObject ? list[0].doc : list.map(r => r.doc), null, 2)
+      ? docs.map(d => JSON.stringify(d) + '\n').join('')
+      : JSON.stringify(isObject ? list[0].doc : docs, null, 2)
     fs.writeFileSync(file, text, { encoding: 'utf8', mode: 0o600 })
-    written.push({ collection, rows: list.length, file })
+    written.push({ collection, rows: docs.length || (isObject ? 1 : 0), file })
   }
   return written
 }

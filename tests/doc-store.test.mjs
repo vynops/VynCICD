@@ -152,6 +152,23 @@ test('a failed write rolls back, keeps the change pending, and is retried', asyn
   store.resetDocStore()
 })
 
+test('an emptied collection survives a restart as empty, not as never written', async () => {
+  const db = fakeDb()
+  let store = freshStore()
+  await store.hydrateDocStore(db.connect)
+  store.dbSave('repos.json', [{ id: 'r1' }])
+  await store.flushDocStore()
+  store.dbSave('repos.json', [])
+  await store.flushDocStore()
+  store = freshStore()
+  await store.hydrateDocStore(db.connect)
+  assert.deepEqual(store.dbLoad('repos.json'), [])
+  store.dbSave('repos.json', [{ id: 'r2' }])
+  await store.flushDocStore()
+  assert.deepEqual(db.rows('repos').map(r => r.id), ['r2'], 'the empty marker is replaced by real rows')
+  store.resetDocStore()
+})
+
 test('audit events append to Postgres and keep newest-first reads', async () => {
   const db = fakeDb()
   const store = freshStore()
@@ -180,6 +197,7 @@ test('pg-tool export writes back the same files that import read', async () => {
     fs.writeFileSync(path.join(src, 'runs.json'), JSON.stringify([{ id: 'a', n: 1 }, { n: 2 }, { id: 'a', n: 3 }]))
     fs.writeFileSync(path.join(src, 'settings.json'), JSON.stringify({ publicUrl: 'https://ci', nested: { b: 1, a: 2 } }))
     fs.writeFileSync(path.join(src, 'audit.jsonl'), '{"id":"1","action":"x"}\n{"id":"2","action":"y"}\n')
+    fs.writeFileSync(path.join(src, 'repos.json'), '[]')
     const db = fakeDb()
     await importData(db.client, src)
     await exportData(db.client, out)
@@ -188,6 +206,7 @@ test('pg-tool export writes back the same files that import read', async () => {
     assert.deepEqual(after.map(c => c.collection), before.map(c => c.collection))
     for (const c of before) assert.equal(digest(after.find(a => a.collection === c.collection).rows), digest(c.rows), c.collection)
     assert.ok(fs.existsSync(path.join(out, 'audit.jsonl')))
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(out, 'repos.json'), 'utf8')), [])
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

@@ -289,13 +289,15 @@ export function extractIdentity(claims: Record<string, unknown>, userinfo: Recor
   if (userinfo.sub !== undefined && userinfo.sub !== sub) userinfo = {}
   const pick = (key: string) => (typeof claims[key] === 'string' && claims[key]) || (typeof userinfo[key] === 'string' && userinfo[key]) || ''
   let email = String(pick('email')).trim()
+  let fromFallback = false
   if (!email) {
     const alt = String(pick('preferred_username') || pick('upn')).trim()
-    if (EMAIL_RE.test(alt)) email = alt
+    if (EMAIL_RE.test(alt)) { email = alt; fromFallback = true }
   }
   if (!EMAIL_RE.test(email) || email.length > 254) throw new OidcError('missing_email', 'The identity provider did not return an email address (request the "email" scope).')
   const verified = claims.email_verified ?? userinfo.email_verified
-  const emailVerified = verified === true || verified === 'true' ? true : verified === false || verified === 'false' ? false : null
+  // email_verified describes the "email" claim only, never a username/UPN fallback.
+  const emailVerified = fromFallback ? null : verified === true || verified === 'true' ? true : verified === false || verified === 'false' ? false : null
   const claim = groupsClaim.trim() || 'groups'
   const groups = Array.from(new Set([...groupsFrom(claimAt(claims, claim)), ...groupsFrom(claimAt(userinfo, claim))]))
   const name = String(pick('name') || [pick('given_name'), pick('family_name')].filter(Boolean).join(' ') || email.split('@')[0]).slice(0, 120)
@@ -341,7 +343,8 @@ export function resolveOidcAccount(
     if (!opts.oidcLinkByEmail) {
       return { action: 'deny', reason: 'local_account_exists', message: 'A password account with this email already exists. Ask an admin to enable account linking.' }
     }
-    if (identity.emailVerified === false) return { action: 'deny', reason: 'email_unverified', message: 'Your email address is not verified at the identity provider.' }
+    // Linking takes over an existing account, so it needs an email the provider has explicitly verified.
+    if (identity.emailVerified !== true) return { action: 'deny', reason: 'email_unverified', message: 'Your identity provider has not confirmed your email address, so it cannot be linked to an existing account.' }
     if (!byEmail.active) return { action: 'deny', reason: 'account_inactive', message: 'This account has been deactivated.' }
     return { action: 'link', user: byEmail }
   }

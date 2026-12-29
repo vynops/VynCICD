@@ -54,6 +54,7 @@ const MAX_STAGE_MS      = Number(process.env.MAX_STAGE_TIMEOUT_MS ?? '300000')
 const RUNNER_VERSION    = '2.0.0'
 const RUNNER_ID         = (process.env.RUNNER_ID || os.hostname()).replace(/[^A-Za-z0-9._-]/g, '-').replace(/^[^A-Za-z0-9]+/, '').slice(0, 100) || 'runner'
 const K8S_ENABLED       = process.env.RUNNER_K8S_ENABLED === 'true' || !!process.env.RUNNER_K8S_KUBECONFIG
+const ALLOW_UNTRUSTED_HOST = process.env.RUNNER_ALLOW_UNTRUSTED_HOST === 'true'
 const LABELS            = runnerLabels(process.env.RUNNER_LABELS, K8S_ENABLED)
 const STAGE_CONCURRENCY = Math.max(1, Number(process.env.RUNNER_STAGE_CONCURRENCY ?? '4') || 4)
 const ARTIFACT_MAX_BYTES = Math.max(1, Number(process.env.RUNNER_ARTIFACT_MAX_MB ?? '200') || 200) * 1024 * 1024
@@ -267,14 +268,20 @@ async function executeStage(run, stage, workDir, settings, session = newSession(
   const timeoutMs = Math.max(1000, Number(stage.timeoutMinutes ?? settings.defaultTimeoutMinutes) * 60000)
   let stageSecrets = {}
   let cacheState = null
+  const shellStage = type === 'run' || type === 'test' || type === 'build'
+  // Fork pull requests run untrusted code: on the host it could read the runner's own credentials
+  // (/proc/$PPID/environ, kubeconfig), so it goes to an isolated build pod or is refused.
+  const onK8s = shellStage && (stage.executor === 'kubernetes' || (run.untrusted === true && K8S_ENABLED))
 
   try {
+    if (run.untrusted === true && shellStage && !onK8s && !ALLOW_UNTRUSTED_HOST) {
+      throw new Error('fork pull request builds need the Kubernetes executor (RUNNER_K8S_ENABLED=true) on this runner; set RUNNER_ALLOW_UNTRUSTED_HOST=true to run them on the host (unsafe)')
+    }
     // Secrets are released per stage, only after the server accepted this stage as running (gate passed).
     // A failed fetch fails the stage rather than running it without its secrets.
     stageSecrets = (await apiFetch(`/api/runner/vault?runId=${encodeURIComponent(runId)}&stage=${encodeURIComponent(name)}`)).variables ?? {}
     const env = { ...ciEnv(run, stage), ...stageSecrets }
     mask = secretMasker(Object.values(stageSecrets))
-    const onK8s = stage.executor === 'kubernetes' && (type === 'run' || type === 'test' || type === 'build')
 
     if (!onK8s) {
       // Outputs of earlier stages that ran in another session (e.g. before an approval gate) or that this
@@ -349,7 +356,7 @@ async function executeStage(run, stage, workDir, settings, session = newSession(
 
   // Post-stage outputs are uploaded while the stage is still "running" on the server. Test reports are
   // collected even from failing stages; artifacts and cache only from successful ones.
-  if (stage.executor !== 'kubernetes') {
+  if (!onK8s) {
     if (stage.reports?.junit) {
       try { onLines(await uploadJunitReports(rawApi, { run, stage, workDir })) } catch (err) { onLines([`[reports] upload failed: ${err.message}`]) }
     }
@@ -362,7 +369,8 @@ async function executeStage(run, stage, workDir, settings, session = newSession(
         exitCode = 1
       }
     }
-    if (exitCode === 0 && cacheState && !cacheState.hit) {
+    // Untrusted (fork) runs may read the cache but never write it, so they cannot poison trusted builds.
+    if (exitCode === 0 && cacheState && !cacheState.hit && run.untrusted !== true) {
       try {
         onLines([await saveCache({ cacheDir: CACHE_DIR, run, stage, workDir, id: cacheState.id, key: cacheState.key, maxBytes: CACHE_MAX_BYTES })])
         const removed = pruneCache(CACHE_DIR, CACHE_MAX_BYTES)
@@ -397,7 +405,7 @@ async function prepareWorkdir(run, settings) {
   const safeId = run.id.replace(/[^a-z0-9-]/gi, '')
   const workDir = path.join(WORKSPACE, safeId)
 
-  const { url: repoUrl, redact } = giteaCloneSource(settings, process.env, run.repoFullName)
+  const { url: repoUrl, publicUrl, redact } = giteaCloneSource(settings, process.env, run.repoFullName)
 
   if (existsSync(workDir)) rmSync(workDir, { recursive: true, force: true })
   mkdirSync(workDir, { recursive: true })
@@ -422,6 +430,7 @@ async function prepareWorkdir(run, settings) {
       return workDir
     }
   }
+  await execFileAsync('git', ['remote', 'set-url', 'origin', publicUrl], { cwd: workDir })
 
   // Build the exact commit: the webhook SHA, or the SHA pinned on first checkout (so a run
   // resumed after an approval gate never picks up commits pushed while it waited).
@@ -431,13 +440,13 @@ async function prepareWorkdir(run, settings) {
   if (pinned && head !== pinned) {
     try {
       try {
-        await execFileAsync('git', ['fetch', '--depth=1', 'origin', pinned], { cwd: workDir, timeout: 60000 })
+        await execFileAsync('git', ['fetch', '--depth=1', repoUrl, pinned], { cwd: workDir, timeout: 60000 })
       } catch (err) {
         const prRef = run.pullRequest?.number
           ? (run.provider === 'gitlab' ? `refs/merge-requests/${run.pullRequest.number}/head` : `refs/pull/${run.pullRequest.number}/head`)
           : null
         if (!prRef) throw err
-        await execFileAsync('git', ['fetch', '--depth=1', 'origin', prRef], { cwd: workDir, timeout: 60000 })
+        await execFileAsync('git', ['fetch', '--depth=1', repoUrl, prRef], { cwd: workDir, timeout: 60000 })
       }
       await execFileAsync('git', ['checkout', '--detach', pinned], { cwd: workDir })
       console.log(`[runner] checked out pinned commit ${pinned.slice(0, 12)}`)
