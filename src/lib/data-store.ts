@@ -76,6 +76,15 @@ export interface PipelineStage extends DeployStageFields {
   executor?: StageExecutor
 }
 
+/** Build-stage supply-chain options (see src/lib/supply-chain.ts). */
+export interface SupplyChainStageFields {
+  sbom?: boolean | 'spdx' | 'cyclonedx'   // generate an SBOM with syft per built image digest
+  sign?: boolean                            // cosign sign by digest with the vault key COSIGN_KEY
+  provenance?: boolean                      // attach a VynCICD SLSA v1 provenance attestation
+  images?: string[]                         // image references the stage builds (default ${IMAGE})
+}
+export interface PipelineStage extends SupplyChainStageFields {}
+
 export type StageExecutor = 'shell' | 'kubernetes'
 export interface StageArtifactSpec { paths: string[]; expireDays?: number }
 export interface StageCacheSpec { key: string; paths: string[] }
@@ -184,6 +193,7 @@ export interface StageRun extends DeployStageFields {
   executor?: StageExecutor
   testReport?: TestReportSummary
 }
+export interface StageRun extends SupplyChainStageFields {}
 
 export interface PipelineRun {
   id: string
@@ -255,6 +265,12 @@ export interface Environment {
   variables: Record<string, string>
   createdAt: string
   promotesTo?: string    // next environment in the promotion order (e.g. dev → staging → prod)
+}
+/** Verify-before-deploy settings: the runner runs cosign verify / verify-attestation before applying. */
+export interface Environment {
+  requireSignedImages?: boolean
+  requireProvenance?: boolean
+  cosignPublicKey?: string   // PEM public key; the environment vault secret COSIGN_PUBLIC_KEY is used when empty
 }
 
 // ─── Cluster ─────────────────────────────────────────────────────────────────

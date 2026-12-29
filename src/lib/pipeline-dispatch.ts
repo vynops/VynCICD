@@ -6,6 +6,7 @@ import { pickDeployFields } from '@/lib/deploy-spec'
 import { isDagStages, stageGraphProblems } from '@/lib/stage-graph'
 import { resolvePipelineDefinition, type ResolvedDefinition } from '@/lib/pipeline-source'
 import { deployStageProblems } from '@/lib/clusters'
+import { pickSupplyChainFields } from '@/lib/supply-chain'
 
 export type RunContext = Pick<PipelineRun,
   'repoFullName' | 'branch' | 'commit' | 'commitSha' | 'commitMessage' | 'author' | 'authorEmail' | 'trigger' | 'cloneUrl' | 'provider'>
@@ -81,6 +82,7 @@ export async function startPipelineRun(pipeline: Pipeline, context: RunContext, 
       ...(s.artifacts ? { artifacts: s.artifacts } : {}),
       ...(s.cache ? { cache: s.cache } : {}),
       ...(s.reports ? { reports: s.reports } : {}),
+      ...(s.type === 'build' ? pickSupplyChainFields(s) : {}),
       ...(stageExecutor === 'kubernetes' ? { executor: 'kubernetes' as const } : {}),
       ...(context.untrusted && s.type === 'deploy' ? { status: 'skipped' as const, logs: [UNTRUSTED_DEPLOY_LOG] } : {}),
     }

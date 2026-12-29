@@ -9,6 +9,8 @@ import { getSettings } from '@/lib/settings-store'
 import { notifyBuildFailed, notifyBuildSucceeded, notifyDeployFailed, notifyIncidentOpened } from '@/lib/notifier'
 import { recordAuditBestEffort } from '@/lib/audit-store'
 import { approverTeamRefs } from '@/lib/team-store'
+import { evaluateDeployPolicy } from '@/lib/policy-gate'
+import type { PolicyDecision } from '@/lib/policy'
 
 function authRunner(req: NextRequest): boolean {
   return runnerTokenValid(req.headers.get('x-runner-token'))
@@ -64,6 +66,21 @@ export async function POST(
     return NextResponse.json({ error: 'run not found' }, { status: 404 })
   }
 
+  // Deploy policies may call OPA, so they are evaluated before the synchronous update below and applied
+  // only once the stage has passed its approval gate and the transition is legal.
+  const pre = run.stages.find(s => s.name === body.stage)
+  let policyDecision: PolicyDecision | null | undefined
+  if (body.status === 'running' && pre?.type === 'deploy' && !run.untrusted) {
+    try {
+      policyDecision = await evaluateDeployPolicy(run, pre, loadEnvironments())
+    } catch (error) {
+      console.error('[policy] evaluation failed', error instanceof Error ? error.message : error)
+      policyDecision = { allowed: false, reasons: ['Deploy policy could not be evaluated (fail closed).'], sources: ['error'] }
+    }
+    const fresh = loadRuns().find(r => r.id === id)
+    if (fresh) Object.assign(run, fresh)
+  }
+
   const stageIdx = run.stages.findIndex(s => s.name === body.stage)
   if (stageIdx === -1) {
     recordAuditBestEffort('runner', 'pipeline.run.stage', 'failed', `run=${id};reason=stage_not_found`, req)
@@ -108,6 +125,37 @@ export async function POST(
         updateRun(id, { status: isDagStages(run.stages) ? deriveRunStatus(run) : 'awaiting_approval' })
       }
       return NextResponse.json({ error: reason, code: 'approval_required' }, { status: 409 })
+    }
+  }
+
+  if (body.status === 'running' && target.type === 'deploy') {
+    if (policyDecision === undefined) {
+      return NextResponse.json({ error: 'Deploy policy was not evaluated (fail closed).', code: 'policy_denied', reasons: ['Deploy policy was not evaluated.'] }, { status: 409 })
+    }
+    if (policyDecision) {
+      const reasons = policyDecision.reasons
+      recordAuditBestEffort('runner', 'policy.decision', policyDecision.allowed ? 'allowed' : 'denied',
+        `pipeline=${run.pipelineId};run=${id};stage=${body.stage};environment=${target.environment ?? 'none'};sources=${policyDecision.sources.join(',')}${reasons.length ? `;reasons=${reasons.join(' | ').slice(0, 1500)}` : ''}`, req)
+      if (!policyDecision.allowed) {
+        const now = new Date().toISOString()
+        run.stages[stageIdx] = {
+          ...target,
+          status: 'failed',
+          startedAt: body.startedAt ?? now,
+          finishedAt: now,
+          durationMs: 0,
+          exitCode: 1,
+          logs: [...(target.logs ?? []), `[policy] deploy to "${target.environment}" denied by policy:`, ...reasons.map(r => `[policy] - ${r}`)],
+        }
+        const runStatus = deriveRunStatus(run)
+        updateRun(id, {
+          stages: run.stages,
+          status: runStatus,
+          error: `Deploy stage "${body.stage}" denied by policy: ${reasons[0] ?? 'denied'}`,
+          ...(runStatus === 'failed' && !run.finishedAt ? { finishedAt: now } : {}),
+        })
+        return NextResponse.json({ error: 'Deploy denied by policy.', code: 'policy_denied', reasons }, { status: 409 })
+      }
     }
   }
 

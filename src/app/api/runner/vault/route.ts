@@ -4,6 +4,7 @@ import { loadEnvironments, loadRuns } from '@/lib/data-store'
 import { earlierStagesClear, gateSatisfied } from '@/lib/approvals'
 import { isDagStages } from '@/lib/stage-graph'
 import { secretsForRun } from '@/lib/vault-store'
+import { SIGNING_SECRET_NAMES } from '@/lib/supply-chain'
 
 // GET /api/runner/vault?runId=...&stage=... — runner-only; decrypted variables for the stage it is executing.
 // Released only while that stage is running, so a gated deploy stage gets its environment secrets after approval.
@@ -29,7 +30,11 @@ export async function GET(req: NextRequest) {
   if (run.untrusted) return NextResponse.json({ variables: {} }, { headers: { 'Cache-Control': 'no-store' } })
   try {
     const secrets = secretsForRun({ pipelineId: run.pipelineId, stages: [stage] })
-    const variables = { ...secrets.pipeline, ...(stage.environment ? secrets.environments[stage.environment] ?? {} : {}) }
+    const variables: Record<string, string> = { ...secrets.pipeline, ...(stage.environment ? secrets.environments[stage.environment] ?? {} : {}) }
+    // Signing keys only go to a build stage that signs or attests (never to tests, scripts or deploys).
+    if (!(stage.type === 'build' && (stage.sign || stage.provenance))) {
+      for (const name of SIGNING_SECRET_NAMES) delete variables[name]
+    }
     return NextResponse.json({ variables }, { headers: { 'Cache-Control': 'no-store' } })
   } catch (error) {
     console.error('[secrets] runner release failed', error instanceof Error ? error.message : 'unknown error')

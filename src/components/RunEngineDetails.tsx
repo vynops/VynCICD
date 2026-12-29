@@ -94,7 +94,7 @@ function formatSize(bytes: number) {
 }
 
 export function RunArtifacts({ run }: { run: PipelineRun }) {
-  const declares = run.stages.some(s => s.artifacts || s.reports)
+  const declares = run.stages.some(s => s.artifacts || s.reports || s.sbom || s.provenance)
   const { data } = useSWR<{ artifacts: ArtifactView[] }>(declares ? `/api/runs/${encodeURIComponent(run.id)}/artifacts` : null, fetchJson, { refreshInterval: ['running', 'pending'].includes(run.status) ? 10000 : 0 })
   if (!declares) return null
   const artifacts = data?.artifacts ?? []

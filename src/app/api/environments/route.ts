@@ -6,6 +6,7 @@ import { resolveDeployTarget, validateEnvironment } from '@/lib/clusters'
 import { recordAuditBestEffort } from '@/lib/audit-store'
 import { parseEnvironmentTeams } from '@/lib/access'
 import { loadTeams } from '@/lib/team-store'
+import { applyEnvironmentSupplyChain, parseEnvironmentSupplyChain } from '@/lib/supply-chain'
 import crypto from 'crypto'
 
 function dropUndefined<T extends object>(value: T): Partial<T> {
@@ -38,7 +39,9 @@ export async function POST(req: NextRequest) {
   }
   const teams = parseEnvironmentTeams(body, () => new Set(loadTeams().map(t => t.id)))
   if ('error' in teams) return NextResponse.json({ error: teams.error }, { status: 400 })
-  const env: Environment = { ...result.value, ...dropUndefined(teams.value), id: crypto.randomUUID(), variables: {}, createdAt: new Date().toISOString() }
+  const supply = parseEnvironmentSupplyChain(body)
+  if ('error' in supply) return NextResponse.json({ error: supply.error }, { status: 400 })
+  const env: Environment = applyEnvironmentSupplyChain({ ...result.value, ...dropUndefined(teams.value), id: crypto.randomUUID(), variables: {}, createdAt: new Date().toISOString() }, supply.value)
   envs.push(env)
   saveEnvironments(envs)
   recordAuditBestEffort(auth.id, 'environment.create', 'succeeded', `environment=${env.name};cluster=${env.clusterName}`, req)

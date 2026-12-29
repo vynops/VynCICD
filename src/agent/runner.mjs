@@ -28,6 +28,8 @@
  *   RUNNER_CACHE_MAX_MB   — cache size before LRU pruning (default: 2048)
  *   RUNNER_K8S_ENABLED    — "true" to run `executor: kubernetes` stages as pods (adds the "kubernetes" label)
  *   RUNNER_K8S_KUBECONFIG / RUNNER_K8S_NAMESPACE / RUNNER_K8S_GIT_IMAGE — see ops/k8s-runner/README.md
+ *   RUNNER_COSIGN_TLOG    — "true" to upload signatures to / verify against the Rekor transparency log
+ *   RUNNER_COSIGN_ALLOW_INSECURE_REGISTRY — "true" for cosign against plain-HTTP registries
  */
 
 import { execFile, spawn } from 'node:child_process'
@@ -39,8 +41,9 @@ import { executeSecurityScans } from './security-scan.mjs'
 import { giteaCloneSource } from './gitea-source.mjs'
 import { executeDeployStage } from './deploy-stage.mjs'
 import { executeK8sStage, garbageCollect, k8sConfig } from './k8s-executor.mjs'
-import { pruneCache, restoreCache, restoreStageArtifacts, saveCache, uploadJunitReports, uploadStageArtifacts } from './workspace-files.mjs'
+import { pruneCache, restoreCache, restoreStageArtifacts, saveCache, uploadFile, uploadJunitReports, uploadStageArtifacts } from './workspace-files.mjs'
 import { isDagRun, readyStages, runnerLabels, stagesToRestore } from './stage-scheduler.mjs'
+import { IMAGE_REFS_FILE, SIGNING_SECRETS, pinRefs, runSupplyChain, verifyBeforeDeploy, wantsSupplyChain, withoutSigningSecrets } from './supply-chain.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -135,7 +138,7 @@ async function getRuntimeSettings() {
 // credentials are only given to deploy stages (see ciEnv), not to arbitrary build/test commands.
 const CHILD_ENV_DENYLIST = new Set([
   'RUNNER_SECRET', 'VYNCICD_SECRET', 'VYNCICD_ENCRYPTION_KEY', 'VYNCICD_DATABASE_URL', 'GITEA_TOKEN',
-  'KUBECONFIG', 'RUNNER_K8S_KUBECONFIG',
+  'KUBECONFIG', 'RUNNER_K8S_KUBECONFIG', ...SIGNING_SECRETS,
 ])
 
 /** Plain CI variables (no inherited process env) — also what Kubernetes build pods receive. */
@@ -257,6 +260,13 @@ async function executeStage(run, stage, workDir, settings, session = newSession(
       return { status: 'awaiting_approval', exitCode: 0 }
     }
     if (err.status === 409 && err.code === 'approval_rejected') return { status: 'cancelled', exitCode: 0 }
+    if (err.status === 409 && err.code === 'policy_denied') {
+      // The server already failed the stage and logged the reasons; a policy decision is never retried.
+      let reasons = []
+      try { reasons = JSON.parse(err.message.slice(err.message.indexOf('{'))).reasons ?? [] } catch { /* no JSON body */ }
+      console.log(`[runner] stage=${name} denied by deploy policy${reasons.length ? `: ${reasons.join('; ')}` : ''}`)
+      return { status: 'failed', exitCode: 1, policyDenied: true, error: `Deploy stage "${name}" denied by policy${reasons[0] ? `: ${reasons[0]}` : ''}` }
+    }
     throw err
   }
   console.log(`[runner] stage=${name} type=${type} starting`)
@@ -280,7 +290,8 @@ async function executeStage(run, stage, workDir, settings, session = newSession(
     // Secrets are released per stage, only after the server accepted this stage as running (gate passed).
     // A failed fetch fails the stage rather than running it without its secrets.
     stageSecrets = (await apiFetch(`/api/runner/vault?runId=${encodeURIComponent(runId)}&stage=${encodeURIComponent(name)}`)).variables ?? {}
-    const env = { ...ciEnv(run, stage), ...stageSecrets }
+    // Signing keys are only handed to cosign, never to the build command or build pods.
+    const env = { ...ciEnv(run, stage), ...withoutSigningSecrets(stageSecrets), VYNCICD_IMAGE_REFS_FILE: path.join(workDir, IMAGE_REFS_FILE) }
     mask = secretMasker(Object.values(stageSecrets))
 
     if (!onK8s) {
@@ -307,7 +318,7 @@ async function executeStage(run, stage, workDir, settings, session = newSession(
       const { url: gitUrl } = giteaCloneSource(settings, process.env, run.repoFullName)
       const result = await executeK8sStage({
         run, stage, runnerId: RUNNER_ID, gitUrl, timeoutMs, onLines,
-        variables: { ...ciVars(run), ...stageSecrets },
+        variables: { ...ciVars(run), ...withoutSigningSecrets(stageSecrets) },
       })
       exitCode = result.exitCode
       durationMs = result.durationMs
@@ -317,6 +328,14 @@ async function executeStage(run, stage, workDir, settings, session = newSession(
       const result = await runCommand('bash', ['-c', shellCmd], { cwd: workDir, env }, onLines, timeoutMs)
       exitCode = result.exitCode
       durationMs = result.durationMs
+      if (exitCode === 0 && wantsSupplyChain(stage)) {
+        const started = Date.now()
+        await runSupplyChain({
+          run, stage, workDir, tmpDir: session.tmpDir, onLines, apiFetch, rawApi, uploadFile, runnerId: RUNNER_ID, resolveTemplate,
+          env: { ...env, ...Object.fromEntries(SIGNING_SECRETS.filter(k => stageSecrets[k] !== undefined).map(k => [k, stageSecrets[k]])) },
+        })
+        durationMs += Date.now() - started
+      }
 
     } else if (type === 'scan') {
       const result = await executeSecurityScans({
@@ -328,9 +347,15 @@ async function executeStage(run, stage, workDir, settings, session = newSession(
       skipped = result.skipped
 
     } else if (type === 'deploy') {
+      const resolveTarget = environment => apiFetch(`/api/runner/deploy-target?environment=${encodeURIComponent(environment)}`)
+      // Verify signatures/provenance of every digest this stage deploys before anything is applied.
+      const target = await resolveTarget(stage.environment ?? run.environment ?? '').catch(() => null)
+      const verified = target?.ok
+        ? await verifyBeforeDeploy({ run, stage, target, secrets: stageSecrets, onLines, apiFetch, tmpDir: session.tmpDir, env })
+        : { images: [] }
       const result = await executeDeployStage({
-        run, stage, workDir, env, timeoutMs, runCommand, onLines, resolveTemplate,
-        resolveTarget: environment => apiFetch(`/api/runner/deploy-target?environment=${encodeURIComponent(environment)}`),
+        run: verified.images.length ? { ...run, verifiedImages: pinRefs(verified.images, env) } : run,
+        stage, workDir, env, timeoutMs, runCommand, onLines, resolveTemplate, resolveTarget,
       })
       exitCode = result.exitCode
       durationMs = result.durationMs
@@ -500,7 +525,7 @@ async function processRun(run, settings) {
         }
         await patchRun(run.id, {
           status: 'failed',
-          error: `Stage "${stage.name}" failed with exit code ${result.exitCode}`,
+          error: result.error ?? `Stage "${stage.name}" failed with exit code ${result.exitCode}`,
           finishedAt: new Date().toISOString(),
         })
         return
@@ -529,7 +554,7 @@ async function runStageWithRetries(run, stage, workDir, settings, session) {
   let result
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     result = await executeStage(run, stage, workDir, settings, session)
-    if (result.status !== 'failed' || attempt === maxAttempts) break
+    if (result.status !== 'failed' || result.policyDenied || attempt === maxAttempts) break
     await reportStage(run.id, stage.name, { status: 'pending', retries: attempt })
     console.log(`[runner] retrying stage=${stage.name} attempt=${attempt + 1}/${maxAttempts}`)
   }
