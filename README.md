@@ -825,6 +825,149 @@ spec:
           image: ${K8S_IMAGE}
 ```
 
+### Supply-chain security
+
+Build stages can generate an SBOM, sign the built images and attach SLSA v1
+provenance. Everything happens by image **digest** after the build command
+succeeds:
+
+```yaml
+stages:
+  - name: build
+    type: build
+    run: |
+      docker build -t ${IMAGE} .
+      docker push ${IMAGE}
+    sbom: true          # or "spdx" (default) / "cyclonedx"
+    sign: true          # cosign sign with the vault key COSIGN_KEY
+    provenance: true    # cosign attest --type slsaprovenance1
+    images:             # optional, defaults to ${IMAGE}
+      - ${IMAGE}
+```
+
+The same options are available in the pipeline form (build stages only; not on
+the `kubernetes` executor).
+
+- **Which images.** The runner reads one reference per line from
+  `$VYNCICD_IMAGE_REFS_FILE` if the build command writes it (for example
+  `echo "$IMAGE@$(crane digest $IMAGE)" >> "$VYNCICD_IMAGE_REFS_FILE"`). If the
+  file is empty, it uses the stage `images:` list, else `${IMAGE}`. Tags are
+  resolved to `repo@sha256:…` with `docker image inspect` (RepoDigests, set by
+  `docker push`) or `crane digest`. If no digest can be resolved, the stage fails.
+- **SBOM.** `syft <image@digest> -o spdx-json|cyclonedx-json=…`. The file is
+  stored as a run artifact (`sbom-<digest>.spdx.json`).
+- **Signing.** Store the cosign private key in the vault as `COSIGN_KEY`
+  (PEM), plus `COSIGN_PASSWORD` if the key is encrypted, for the pipeline or
+  environment. These two variables are released only to build stages with
+  `sign`/`provenance`. They are stripped from the build command's environment
+  and from Kubernetes pods, passed only to `cosign` via `env://COSIGN_KEY`, and
+  never logged.
+- **Provenance.** VynCICD generates the SLSA v1 predicate on the server. It
+  contains:
+  - the builder id (public URL) and the run invocation URL;
+  - the pipeline, stage, repository, branch, commit and trigger;
+  - the clone URL without credentials as material, and the timestamps.
+
+  The runner attaches it with `cosign attest --type slsaprovenance1`, and a copy
+  is kept as a run artifact.
+- **Fork pull requests** never receive the key and never sign or attest; only
+  the SBOM is produced.
+- **Records.** Each digest gets a supply-chain record: repo, commit and run,
+  SBOM artifact, signed flag and key id, provenance, and the vulnerability
+  summary of the run's scans. Records are shown on the run detail page
+  ("Supply chain") and the Security page. API:
+  `GET /api/supply-chain[?runId=]` (viewer).
+
+If `syft` or `cosign` is missing on the runner, the stage fails with an
+installation hint. Nothing is skipped silently.
+
+**Verify before deploy.** In **Environments → Verify before deploy**, enable
+*Require signed images* and/or *Require provenance*. Then provide the cosign
+public key, either in the environment or as the vault variable
+`COSIGN_PUBLIC_KEY`. Before a deploy stage applies anything, the runner runs
+`cosign verify` and/or `cosign verify-attestation --type slsaprovenance1` for
+every image digest the stage deploys:
+
+- digests built and recorded in the run;
+- the promoted digests;
+- `@sha256:` references in a kubectl manifest.
+
+Verification fails closed when the key or digests are missing or a check
+fails. Verified digests are pinned into kubectl manifests, so `${K8S_IMAGE}`
+deploys exactly what was verified.
+
+Runner prerequisites:
+
+- `syft` (SBOM) and `cosign` v2 (sign/attest/verify) on the PATH; `crane` is
+  optional for digest resolution.
+- `RUNNER_COSIGN_TLOG=true` uploads to and verifies against the Rekor
+  transparency log (off by default for private registries).
+- `RUNNER_COSIGN_ALLOW_INSECURE_REGISTRY=true` is for HTTP lab registries.
+
+### Deploy policies
+
+**Deploy → Policies** (admin) defines per-environment rules. The server
+evaluates them when a deploy stage asks to start, after its approval gate. A
+runner, repository YAML or webhook cannot skip them. A denied deploy fails the
+stage: the runner receives `409 {code: "policy_denied", reasons}` and the
+reasons appear in the stage log. Every decision is audited as `policy.decision`.
+
+| Rule | Meaning |
+|---|---|
+| `requireSignedImages` / `requireProvenance` / `requireSbom` | Every deployed digest has a record with that fact |
+| `maxSeverity` | Highest scan severity allowed for the run/commit (`none`…`critical`); no scan = deny |
+| `allowedRegistries` | Registry hosts, repo prefixes or globs (`ghcr.io/acme/*`) |
+| `allowedBranches` | Source branch globs (`main`, `release/*`, `!release/old`) |
+| `deployWindows` | e.g. `mon-fri 09:00-17:00`, in the Settings timezone; windows may wrap midnight |
+
+```bash
+curl -X PUT "$VYNCICD/api/policies" -H 'Content-Type: application/json' -b "$COOKIE" -d '{
+  "environments": { "production": {
+    "requireSignedImages": true, "requireProvenance": true, "maxSeverity": "medium",
+    "allowedRegistries": ["registry.example.com"], "allowedBranches": ["main"],
+    "deployWindows": [{ "days": ["mon","tue","wed","thu"], "start": "09:00", "end": "17:00" }] } },
+  "opa": { "url": "http://opa:8181", "packagePath": "vyncicd/deploy", "timeoutMs": 3000 }
+}'
+```
+
+**OPA (optional).** When an OPA URL is set, VynCICD POSTs `{"input": …}` to
+`<url>/v1/data/<package>`. The input contains run, stage, environment,
+pipeline, images (with supply-chain facts), scans, trigger, user, approval,
+time and timezone. The deploy is allowed only if the result is `true`, or
+`allow == true` with an empty `deny`. Errors, timeouts and undefined results
+deny (fail closed). Set `VYNCICD_OPA_TOKEN` to send a bearer token.
+
+```rego
+package vyncicd.deploy
+
+import rego.v1
+
+default allow := false
+
+allow if count(deny) == 0
+
+deny contains msg if {
+  input.environment.name == "production"
+  some img in input.images
+  not img.signed
+  msg := sprintf("%s is not signed", [img.image])
+}
+
+deny contains "production deploys need a push or promotion trigger" if {
+  input.environment.name == "production"
+  not input.trigger in {"push", "promotion"}
+}
+```
+
+Limitations:
+
+- Policies apply to native deploy stages and are keyed by environment name.
+- A required approvals *count* is not supported; use the environment's
+  approval gate.
+- Only digest references are verified cryptographically. Helm/Kustomize-rendered
+  and tag-only third-party images are checked by the registry and branch rules,
+  but are neither verified nor pinned.
+
 ---
 
 ## Jenkins CI

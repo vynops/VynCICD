@@ -9,6 +9,7 @@ import { timeAgo, duration, cn, exportCsv } from '@/lib/utils'
 import type { PipelineRun, StageRun } from '@/lib/data-store'
 import { fetchJson, fetchList } from '@/lib/fetch-json'
 import { RunArtifacts, StageGraph, StageTestReport } from '@/components/RunEngineDetails'
+import { RunSupplyChain } from '@/components/SupplyChainPanel'
 
 
 const STATUS_COLOR: Record<string, string> = {
@@ -196,6 +197,7 @@ function RunDetail({ run, onChanged }: { run: PipelineRun; onChanged?: () => voi
       )}
       {!external && <StageGraph run={run} />}
       {!external && <RunArtifacts run={run} />}
+      {!external && <RunSupplyChain run={run} />}
       {run.executionMode === 'jenkinsfile' && (
         <div className="mb-4 p-3 rounded-lg bg-blue-500/10 border border-blue-500/20 text-xs text-blue-300">
           Jenkinsfile pipeline{run.jenkinsBuildNumber != null ? ` · build #${run.jenkinsBuildNumber}` : ''}

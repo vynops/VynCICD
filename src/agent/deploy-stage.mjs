@@ -326,7 +326,7 @@ export async function executeDeployStage({ run, stage, workDir, env, timeoutMs, 
     KUBECONFIG: target.kubeconfigPath,
     ...imageVariables(run, env),
   }
-  const pinnedRefs = run?.promotion?.imageDigests ?? []
+  const pinnedRefs = run?.promotion?.imageDigests ?? run?.verifiedImages ?? []
   if (run?.promotion) {
     onLines([`[deploy] ${run.promotion.kind} of deployment ${run.promotion.sourceDeploymentId} from ${run.promotion.sourceEnvironment}; image ${deployEnv.VYNCICD_IMAGE || 'unknown'}`])
   }

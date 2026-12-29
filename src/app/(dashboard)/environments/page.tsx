@@ -48,6 +48,9 @@ function EnvModal({ env, envs, clusters, onClose, onSave }: { env?: Environment;
   const [approvers, setApprovers] = useState(env?.approvers?.join(', ') ?? '')
   const [approverTeams, setApproverTeams] = useState<string[]>(env?.approverTeams ?? [])
   const [deployTeams, setDeployTeams] = useState<string[]>(env?.deployTeams ?? [])
+  const [requireSignedImages, setRequireSignedImages] = useState(env?.requireSignedImages ?? false)
+  const [requireProvenance, setRequireProvenance] = useState(env?.requireProvenance ?? false)
+  const [cosignPublicKey, setCosignPublicKey] = useState(env?.cosignPublicKey ?? '')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const selectedCluster = clusters.find(c => c.name === clusterName)
@@ -62,6 +65,7 @@ function EnvModal({ env, envs, clusters, onClose, onSave }: { env?: Environment;
       requiresApproval, approvers: approvers.split(',').map(s => s.trim()).filter(Boolean),
       protected: isProtected,
       approverTeams, deployTeams,
+      requireSignedImages, requireProvenance, cosignPublicKey: cosignPublicKey.trim(),
     }
     setError('')
     try {
@@ -157,6 +161,23 @@ function EnvModal({ env, envs, clusters, onClose, onSave }: { env?: Environment;
           <div>
             <label className="text-[11px] text-slate-400 block mb-1.5">Deploy teams <span className="text-slate-600">(optional — when set, only admins and these teams can manually run pipelines that deploy here)</span></label>
             <TeamPicker value={deployTeams} onChange={setDeployTeams} />
+          </div>
+          <div className="rounded-lg border border-slate-800 p-3 space-y-2">
+            <div className="text-[11px] text-slate-400">Verify before deploy <span className="text-slate-600">(the runner runs cosign verify for every image digest before applying; fails closed)</span></div>
+            <label className="flex items-center gap-3 cursor-pointer">
+              <input type="checkbox" checked={requireSignedImages} onChange={e => setRequireSignedImages(e.target.checked)} className="w-4 h-4 rounded border-slate-700 bg-slate-900 text-emerald-500 focus:ring-emerald-500/30" />
+              <span className="text-xs text-slate-300">Require signed images</span>
+            </label>
+            <label className="flex items-center gap-3 cursor-pointer">
+              <input type="checkbox" checked={requireProvenance} onChange={e => setRequireProvenance(e.target.checked)} className="w-4 h-4 rounded border-slate-700 bg-slate-900 text-emerald-500 focus:ring-emerald-500/30" />
+              <span className="text-xs text-slate-300">Require SLSA provenance attestation</span>
+            </label>
+            {(requireSignedImages || requireProvenance) && (
+              <div>
+                <label className="text-[11px] text-slate-400 block mb-1.5">Cosign public key (PEM) <span className="text-slate-600">— or set the vault variable COSIGN_PUBLIC_KEY for this environment</span></label>
+                <textarea rows={3} value={cosignPublicKey} onChange={e => setCosignPublicKey(e.target.value)} placeholder={'-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----'} className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-[11px] font-mono text-white placeholder-slate-600 focus:outline-none focus:border-emerald-500/50" />
+              </div>
+            )}
           </div>
         </div>
         <div className="flex gap-3 mt-6">
@@ -343,6 +364,11 @@ export default function EnvironmentsPage() {
               {env.requiresApproval && (
                 <div className="flex items-center gap-1.5 text-yellow-400">
                   <Lock className="w-3 h-3" /> Requires approval
+                </div>
+              )}
+              {(env.requireSignedImages || env.requireProvenance) && (
+                <div className="flex items-center gap-1.5 text-sky-400">
+                  <Lock className="w-3 h-3" /> Verifies {[env.requireSignedImages && 'signatures', env.requireProvenance && 'provenance'].filter(Boolean).join(' + ')}
                 </div>
               )}
               {env.approvers.length > 0 && (

@@ -13,6 +13,7 @@ import SecretsPanel from '@/components/SecretsPanel'
 import { EMPTY_ENGINE_FORM, PipelineDefinitionFields, type EngineFormState } from '@/components/PipelineDefinitionFields'
 import PipelineEventsFields, { eventsFormFromPipeline, eventsFormToBody, type PipelineEventsForm } from '@/components/pipelines/PipelineEventsFields'
 import DeployStrategyFields from '@/components/pipelines/DeployStrategyFields'
+import SupplyChainStageFields from '@/components/pipelines/SupplyChainStageFields'
 
 const STAGE_TYPES = ['run', 'test', 'build', 'scan', 'deploy', 'notify'] as const
 const STAGE_INPUT = 'w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white font-mono placeholder-slate-600 focus:outline-none focus:border-emerald-500'
@@ -709,7 +710,10 @@ function PipelinesPageContent() {
                         <select
                           className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white focus:outline-none focus:border-emerald-500"
                           value={stage.type}
-                          onChange={e => updateStage(i, { type: e.target.value as PipelineStage['type'] })}
+                          onChange={e => updateStage(i, {
+                            type: e.target.value as PipelineStage['type'],
+                            ...(e.target.value !== 'build' ? { sbom: undefined, sign: undefined, provenance: undefined, images: undefined } : {}),
+                          })}
                         >
                           {STAGE_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
                         </select>
@@ -725,6 +729,8 @@ function PipelinesPageContent() {
                           onChange={e => updateStage(i, { run: e.target.value })}
                         />
                       )}
+
+                      {stage.type === 'build' && <SupplyChainStageFields stage={stage} onChange={patch => updateStage(i, patch)} />}
 
                       {stage.type === 'scan' && (
                         <input

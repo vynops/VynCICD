@@ -3,6 +3,7 @@ import type { DeployStageFields, PipelineStage, StageExecutor } from '@/lib/data
 import { findCycle } from '@/lib/stage-graph'
 import { deployDefinitionProblems, normalizeDeployFields } from '@/lib/deploy-spec'
 import { STRATEGY_KEYS } from '@/lib/deploy-strategy'
+import { pickSupplyChainFields, SUPPLY_CHAIN_KEYS, supplyChainStageProblems, wantsSupplyChain } from '@/lib/supply-chain'
 
 // Pipeline-as-code: parse and validate a repository pipeline file (default .vyncicd.yml) into stages.
 // Pure (no fs/network) so the server, the validate API and tests share one implementation.
@@ -16,7 +17,7 @@ export const LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/
 
 const TOP_KEYS = ['version', 'runsOn', 'executor', 'stages'] as const
 const STAGE_KEYS = ['name', 'type', 'run', 'image', 'manifest', 'environment', 'allowFailure', 'timeoutMinutes',
-  'retryCount', 'needs', 'artifacts', 'cache', 'reports', 'runsOn', 'executor',
+  'retryCount', 'needs', 'artifacts', 'cache', 'reports', 'runsOn', 'executor', 'sbom', 'sign', 'provenance', 'images',
   'deployTool', 'chart', 'chartVersion', 'release', 'namespace', 'valuesFiles', 'set', 'helmTimeout', 'overlay',
   ...STRATEGY_KEYS] as const
 const DEPLOY_KEYS = ['deployTool', 'chart', 'chartVersion', 'release', 'namespace', 'valuesFiles', 'set', 'helmTimeout', 'overlay',
@@ -235,6 +236,17 @@ export function parsePipelineYaml(text: string, options: SpecOptions = {}): Spec
     }
 
     const runnable = type === 'run' || type === 'test' || type === 'build'
+    const supplyPairs = SUPPLY_CHAIN_KEYS.filter(key => sp.has(key))
+    if (supplyPairs.length) {
+      const raw: Record<string, unknown> = { name: stage.name, type }
+      for (const key of supplyPairs) {
+        const node = sp.get(key)!.value
+        raw[key] = isSeq(node) ? node.items.map(scalarValue) : key === 'images' ? [scalarValue(node)] : scalarValue(node)
+      }
+      const problems = supplyChainStageProblems(raw as unknown as PipelineStage)
+      for (const problem of problems) err(sp.get(supplyPairs[0])!.key, problem)
+      if (!problems.length) Object.assign(stage, pickSupplyChainFields(raw as unknown as PipelineStage))
+    }
     const deployPairs = DEPLOY_KEYS.filter(key => sp.has(key))
     if (deployPairs.length) {
       if (type !== 'deploy') err(sp.get(deployPairs[0])!.key, `${stageLabel}: "${deployPairs[0]}" is only valid on deploy stages.`)
@@ -266,6 +278,9 @@ export function parsePipelineYaml(text: string, options: SpecOptions = {}): Spec
     const effective = runnable ? stage.executor ?? executor : undefined
     if (effective === 'kubernetes' && (stage.artifacts || stage.cache || stage.reports)) {
       err(item, `${stageLabel}: artifacts, cache and reports are not supported with the kubernetes executor yet.`)
+    }
+    if (effective === 'kubernetes' && wantsSupplyChain(stage)) {
+      err(item, `${stageLabel}: sbom, sign and provenance are not supported with the kubernetes executor yet.`)
     }
     stages.push(stage)
   })
@@ -320,6 +335,10 @@ export function stageEngineProblems(stages: PipelineStage[], pipelineExecutor?: 
     const effective = runnable ? s.executor ?? pipelineExecutor : undefined
     if (effective === 'kubernetes' && (s.artifacts || s.cache || s.reports)) {
       problems.push(`${label}: artifacts, cache and reports are not supported with the kubernetes executor yet.`)
+    }
+    problems.push(...supplyChainStageProblems(s))
+    if (effective === 'kubernetes' && wantsSupplyChain(s)) {
+      problems.push(`${label}: sbom, sign and provenance are not supported with the kubernetes executor yet.`)
     }
   }
   return problems

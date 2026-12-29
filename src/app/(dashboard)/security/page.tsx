@@ -7,6 +7,7 @@ import { useRouter, useSearchParams } from 'next/navigation'
 import { Shield, AlertTriangle, CheckCircle, XCircle, AlertCircle, RefreshCw, Key } from 'lucide-react'
 import { timeAgo, cn } from '@/lib/utils'
 import type { SecurityScan, Vulnerability } from '@/lib/data-store'
+import { SupplyChainOverview } from '@/components/SupplyChainPanel'
 
 const fetcher = async (url: string) => {
   const response = await fetch(url)
@@ -262,6 +263,7 @@ function SecurityContent() {
           <p className="text-sm text-slate-500">{selected.length === 0 ? 'No scan results recorded for this reference.' : 'No findings match this filter.'}</p>
         )}
       </div>
+      <SupplyChainOverview />
     </div>
   )
 }

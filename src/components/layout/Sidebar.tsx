@@ -9,7 +9,7 @@ import {
   LayoutDashboard, GitBranch, Play, BookOpen, Layers,
   Rocket, Shield, BarChart2, AlertTriangle, Phone,
   GitMerge, Bot, Users, Settings, LogOut, Menu, X, ChevronRight,
-  GitCommit, Server,
+  GitCommit, Server, Scale,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
@@ -41,6 +41,7 @@ const NAV_GROUPS: NavGroup[] = [
       { href: '/environments', label: 'Environments',  icon: Layers },
       { href: '/deployments',  label: 'Deployments',   icon: Rocket },
       { href: '/security',     label: 'Security',      icon: Shield },
+      { href: '/policies',     label: 'Policies',      icon: Scale },
     ],
   },
   {

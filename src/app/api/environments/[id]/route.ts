@@ -6,6 +6,7 @@ import { recordAuditBestEffort } from '@/lib/audit-store'
 import { parseEnvironmentTeams } from '@/lib/access'
 import { loadTeams } from '@/lib/team-store'
 import { deleteScopeSecrets, listSecrets } from '@/lib/vault-store'
+import { applyEnvironmentSupplyChain, parseEnvironmentSupplyChain } from '@/lib/supply-chain'
 
 export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const auth = await requireRole(req, 'admin')
@@ -23,6 +24,8 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
   }
   const teams = parseEnvironmentTeams(body, () => new Set(loadTeams().map(t => t.id)))
   if ('error' in teams) return NextResponse.json({ error: teams.error }, { status: 400 })
+  const supply = parseEnvironmentSupplyChain(body)
+  if ('error' in supply) return NextResponse.json({ error: supply.error }, { status: 400 })
   const current = envs[idx]
   if (result.value.name !== current.name) {
     const users = pipelinesUsingEnvironment(current.name)
@@ -48,8 +51,9 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     if (value === undefined) delete envs[idx][field]
     else envs[idx][field] = value
   }
+  envs[idx] = applyEnvironmentSupplyChain(envs[idx], supply.value)
   saveEnvironments(envs)
-  recordAuditBestEffort(auth.id, 'environment.update', 'succeeded', `environment=${envs[idx].name};cluster=${envs[idx].clusterName}`, req)
+  recordAuditBestEffort(auth.id, 'environment.update', 'succeeded', `environment=${envs[idx].name};cluster=${envs[idx].clusterName}${envs[idx].requireSignedImages ? ';requireSignedImages' : ''}${envs[idx].requireProvenance ? ';requireProvenance' : ''}`, req)
   return NextResponse.json(envs[idx])
 }
 
