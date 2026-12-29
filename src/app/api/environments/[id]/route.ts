@@ -33,9 +33,13 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
       }, { status: 409 })
     }
   }
-  const { k8sNamespace: _legacyNamespace, ...rest } = current
+  const { k8sNamespace: _legacyNamespace, promotesTo: _previousPromotion, ...rest } = current
   void _legacyNamespace
+  void _previousPromotion
   envs[idx] = { ...rest, ...result.value }
+  if (result.value.name !== current.name) {
+    for (const e of envs) if (e.promotesTo === current.name) e.promotesTo = result.value.name
+  }
   saveEnvironments(envs)
   recordAuditBestEffort(auth.id, 'environment.update', 'succeeded', `environment=${envs[idx].name};cluster=${envs[idx].clusterName}`, req)
   return NextResponse.json(envs[idx])
@@ -54,7 +58,12 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
       error: `Environment "${env.name}" is used by pipeline(s): ${users.map(p => p.name).join(', ')}. Change those pipelines first.`,
     }, { status: 409 })
   }
-  saveEnvironments(envs.filter(e => e.id !== id))
+  saveEnvironments(envs.filter(e => e.id !== id).map(e => {
+    if (e.promotesTo !== env.name) return e
+    const { promotesTo: _removed, ...rest } = e
+    void _removed
+    return rest
+  }))
   try { deleteScopeSecrets('environment', env.name) } catch (error) { console.error('[secrets] environment cleanup failed', error) }
   recordAuditBestEffort(auth.id, 'environment.delete', 'succeeded', `environment=${env.name}`, req)
   return NextResponse.json({ ok: true })

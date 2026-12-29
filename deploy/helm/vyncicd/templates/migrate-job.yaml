@@ -1,0 +1,45 @@
+{{- if .Values.database.enabled }}
+{{- $fullname := include "vyncicd.fullname" . -}}
+# Apply versioned PostgreSQL DDL (ops/postgres/pg-tool.mjs migrate) before the new version starts.
+# With the bundled PostgreSQL the database only exists after install, so the first run is post-install.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $fullname }}-db-migrate
+  labels:
+    {{- include "vyncicd.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migrate
+  annotations:
+    helm.sh/hook: {{ if .Values.postgresql.enabled }}post-install,pre-upgrade{{ else }}pre-install,pre-upgrade{{ end }}
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 6
+  activeDeadlineSeconds: 900
+  template:
+    metadata:
+      labels:
+        {{- include "vyncicd.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: migrate
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "vyncicd.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "vyncicd.appImage" . | quote }}
+          imagePullPolicy: {{ .Values.app.image.pullPolicy }}
+          workingDir: /app
+          command: ["node", "ops/postgres/pg-tool.mjs", "migrate"]
+          env:
+            {{- include "vyncicd.databaseEnv" . | nindent 12 }}
+          securityContext:
+            {{- include "vyncicd.containerSecurityContext" (dict "root" . "readOnly" true) | nindent 12 }}
+          resources:
+            {{- toYaml .Values.migrations.resources | nindent 12 }}
+{{- end }}

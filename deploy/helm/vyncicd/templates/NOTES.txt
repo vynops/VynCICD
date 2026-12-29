@@ -1,0 +1,20 @@
+VynCICD {{ .Chart.AppVersion }} is installed as release "{{ .Release.Name }}".
+
+{{- if .Values.ingress.enabled }}
+URL: http{{ if .Values.ingress.tls.enabled }}s{{ end }}://{{ .Values.ingress.host }}
+{{- else }}
+Reach it locally:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "vyncicd.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
+{{- end }}
+
+Storage: {{ if .Values.database.enabled }}PostgreSQL (VYNCICD_DATABASE_URL from secret {{ .Values.database.existingSecret }}){{ else }}files on PVC {{ include "vyncicd.dataClaim" . }} (single writer: 1 replica, Recreate){{ end }}
+{{- if and .Values.backup.enabled (not .Values.database.enabled) }}
+Every `helm upgrade` first archives the data volume (Job {{ include "vyncicd.fullname" . }}-pre-upgrade-backup).
+{{- end }}
+{{- if .Values.kubeconfigs.existingSecret }}
+Register clusters with kubeconfig paths under {{ .Values.kubeconfigs.mountPath }}/<key>.
+{{- else }}
+No kubeconfigs secret is mounted: set kubeconfigs.existingSecret before registering clusters.
+{{- end }}
+
+Roll back a bad upgrade: helm rollback {{ .Release.Name }} <revision> -n {{ .Release.Namespace }}

@@ -1,10 +1,11 @@
-import type { Pipeline, Repository } from '@/lib/data-store'
+import type { DeployTool, Pipeline, Repository } from '@/lib/data-store'
 import type { ArgoApplicationStatus } from '@/lib/argocd'
 import type { JenkinsJobInfo } from '@/lib/jenkins'
 import { resolveDeployTarget } from '@/lib/clusters'
+import { describeDeploySource } from '@/lib/deploy-spec'
 
 export type PipelineTarget =
-  | { mode: 'native'; stages: { stage: string; environment?: string; cluster?: string; protected?: boolean; ok: boolean; problem?: string }[] }
+  | { mode: 'native'; stages: { stage: string; environment?: string; cluster?: string; protected?: boolean; ok: boolean; problem?: string; tool?: DeployTool; source?: string }[] }
   | {
       mode: 'argocd'; application?: string; project?: string; ok: boolean; error?: string
       destination?: { server?: string; name?: string; namespace?: string; inCluster: boolean }
@@ -89,9 +90,12 @@ export async function describePipelineTarget(pipeline: Pipeline, deps: TargetDep
     mode: 'native',
     stages: pipeline.stages.filter(s => s.type === 'deploy').map(s => {
       const t = resolveDeployTarget(s.environment)
+      // Helm/kustomize stages also show what they deploy; kubectl manifests stay as before.
+      const how = s.deployTool && s.deployTool !== 'kubectl' ? describeDeploySource(s, t.ok ? t.environment.name : s.environment) : undefined
+      const tool = how ? { tool: how.tool, source: how.source } : {}
       return t.ok
-        ? { stage: s.name, environment: t.environment.name, cluster: t.cluster.name, protected: t.environment.protected, ok: true }
-        : { stage: s.name, environment: s.environment, ok: false, problem: t.reason }
+        ? { stage: s.name, environment: t.environment.name, cluster: t.cluster.name, protected: t.environment.protected, ok: true, ...tool }
+        : { stage: s.name, environment: s.environment, ok: false, problem: t.reason, ...tool }
     }),
   }
 }

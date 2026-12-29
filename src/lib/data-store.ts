@@ -40,7 +40,22 @@ export interface Repository {
 }
 
 // ─── Pipeline ─────────────────────────────────────────────────────────────────
-export interface PipelineStage {
+export type DeployTool = 'kubectl' | 'helm' | 'kustomize'
+
+/** Deploy-stage definition beyond the inline manifest. `{{env}}` in paths/values resolves to the target environment name. */
+export interface DeployStageFields {
+  deployTool?: DeployTool           // default kubectl (inline manifest)
+  chart?: string                    // helm: chart path in the repo, repo/chart, or oci:// reference
+  chartVersion?: string             // helm: --version for repo/OCI charts
+  release?: string                  // helm: release name
+  namespace?: string                // helm: --namespace
+  valuesFiles?: string[]            // helm: values files in the repo, e.g. values-{{env}}.yaml
+  set?: Record<string, string>      // helm: --set key=value (values support ${VAR} substitution)
+  helmTimeout?: string              // helm: --timeout, e.g. 5m
+  overlay?: string                  // kustomize: overlay directory in the repo, e.g. k8s/overlays/{{env}}
+}
+
+export interface PipelineStage extends DeployStageFields {
   name: string
   type: 'run' | 'test' | 'build' | 'scan' | 'deploy' | 'notify' | 'manual'
   run?: string
@@ -94,7 +109,7 @@ export interface StageApproval {
   comment?: string
 }
 
-export interface StageRun {
+export interface StageRun extends DeployStageFields {
   name: string
   type?: PipelineStage['type']
   run?: string
@@ -125,7 +140,7 @@ export interface PipelineRun {
   commitMessage: string
   author: string
   authorEmail: string
-  trigger: 'push' | 'pull_request' | 'tag' | 'schedule' | 'manual'
+  trigger: 'push' | 'pull_request' | 'tag' | 'schedule' | 'manual' | 'promotion' | 'rollback'
   status: PipelineRunStatus
   cloneUrl?: string
   provider?: GitProvider
@@ -144,7 +159,19 @@ export interface PipelineRun {
   argoCdHealthStatus?: string
   argoCdUrl?: string
   aiTriage?: string
+  promotion?: RunPromotion  // deploy-only run that redeploys a recorded image (promotion or rollback)
   _demo?: boolean
+}
+
+export interface RunPromotion {
+  kind: 'promotion' | 'rollback'
+  sourceDeploymentId: string        // deployment whose image/definition is redeployed
+  sourceEnvironment: string
+  replacesDeploymentId?: string     // rollback: deployment marked rolled_back when the run succeeds
+  images: string[]
+  imageDigests: string[]            // pinned image references (repo@sha256:...)
+  requestedBy: string
+  reason?: string
 }
 
 // ─── Environment ─────────────────────────────────────────────────────────────
@@ -161,6 +188,7 @@ export interface Environment {
   approvers: string[]    // user emails
   variables: Record<string, string>
   createdAt: string
+  promotesTo?: string    // next environment in the promotion order (e.g. dev → staging → prod)
 }
 
 // ─── Cluster ─────────────────────────────────────────────────────────────────
@@ -206,8 +234,20 @@ export interface Deployment {
   k8sNamespace?: string
   image?: string
   canaryPct?: number
+  pipelineId?: string
+  stage?: string
+  deployTool?: DeployTool
+  deploySource?: string                 // manifest:<stage> | chart reference | overlay path actually used
+  images?: string[]                     // image references from the deployed workloads
+  imageDigests?: string[]               // resolved digests (repo@sha256:...) — what promotion/rollback pin
+  definition?: DeployDefinition         // snapshot of the deploy stage that produced this deployment
+  origin?: 'deploy' | 'promotion' | 'rollback'
+  promotedFrom?: string                 // source deployment id (promotion)
+  rollbackOf?: string                   // deployment id this rollback replaced
   _demo?: boolean
 }
+
+export type DeployDefinition = DeployStageFields & { name: string; manifest?: string; run?: string; timeoutMinutes?: number }
 
 // ─── Security Scan ───────────────────────────────────────────────────────────
 export type VulnSeverity = 'critical' | 'high' | 'medium' | 'low' | 'informational'
@@ -293,6 +333,14 @@ export function addDeployment(data: Omit<Deployment, 'id'>): Deployment {
   deployments.unshift(d)
   saveDeployments(deployments.slice(0, 200))
   return d
+}
+export function updateDeployment(id: string, patch: Partial<Deployment>): Deployment | null {
+  const deployments = loadDeployments()
+  const idx = deployments.findIndex(d => d.id === id)
+  if (idx === -1) return null
+  deployments[idx] = { ...deployments[idx], ...patch, id }
+  saveDeployments(deployments)
+  return deployments[idx]
 }
 
 export function loadScans(): SecurityScan[] { return load('scans.json', []) }

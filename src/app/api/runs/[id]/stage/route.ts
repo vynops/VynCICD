@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { runnerTokenValid } from '@/lib/server-secrets'
-import { loadRuns, updateRun, savePipelines, loadPipelines, addDeployment, loadEnvironments, type PipelineRunStatus } from '@/lib/data-store'
+import { loadRuns, updateRun, savePipelines, loadPipelines, addDeployment, updateDeployment, loadEnvironments, type PipelineRunStatus } from '@/lib/data-store'
+import { deploymentFields, parseDeployReport } from '@/lib/deploy-record'
 import { approvalReason, gateSatisfied, pendingApproval, stageApprovers, stageUpdateProblem } from '@/lib/approvals'
 import { createIncident, loadIncidents } from '@/lib/oncall-store'
 import { getSettings } from '@/lib/settings-store'
@@ -20,6 +21,7 @@ interface StageUpdate {
   exitCode?: number
   image?: string
   k8sNamespace?: string
+  deployment?: unknown
 }
 
 function recipientsFromSettings(): string[] {
@@ -253,8 +255,9 @@ export async function POST(
     completedStage.environment
   ) {
     try {
+      const report = parseDeployReport(body.deployment)
       // Parse k8sNamespace from manifest YAML if not provided by runner
-      let k8sNamespace = body.k8sNamespace
+      let k8sNamespace = body.k8sNamespace ?? report?.namespace
       if (!k8sNamespace && completedStage.manifest) {
         const match = completedStage.manifest.match(/^\s*namespace:\s*(\S+)/m)
         if (match) k8sNamespace = match[1]
@@ -265,7 +268,7 @@ export async function POST(
         repoFullName: run.repoFullName,
         environment: completedStage.environment,
         version: run.commit.slice(0, 7),
-        commit: run.commit,
+        commit: run.commitSha ?? run.checkoutSha ?? run.commit,
         author: run.author,
         status: 'healthy',
         healthGatePassed: true,
@@ -274,10 +277,21 @@ export async function POST(
         finishedAt: body.finishedAt ?? now,
         ...(body.durationMs !== undefined && { durationMs: body.durationMs }),
         ...(body.image ? { image: body.image } : {}),
+        ...deploymentFields(run, completedStage, report),
         ...(k8sNamespace ? { k8sNamespace } : {}),
       })
       recordAuditBestEffort('runner', 'deployment.complete', 'succeeded',
-        `deployment=${deployment.id};run=${id};environment=${completedStage.environment}`, req)
+        `deployment=${deployment.id};run=${id};environment=${completedStage.environment};tool=${deployment.deployTool ?? 'kubectl'};image=${deployment.image ?? 'unknown'}`, req)
+      const replaced = run.promotion?.kind === 'rollback' ? run.promotion.replacesDeploymentId : undefined
+      if (replaced) {
+        updateDeployment(replaced, {
+          status: 'rolled_back',
+          rolledBack: true,
+          rollbackReason: run.promotion?.reason || `Rolled back to deployment ${run.promotion?.sourceDeploymentId} by run ${id}`,
+        })
+        recordAuditBestEffort('runner', 'deployment.rollback.complete', 'succeeded',
+          `deployment=${replaced};restored=${run.promotion?.sourceDeploymentId};run=${id};new_deployment=${deployment.id}`, req)
+      }
     } catch { /* non-fatal */ }
   }
 

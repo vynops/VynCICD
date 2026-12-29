@@ -1,0 +1,14 @@
+apiVersion: v2
+name: vyncicd
+description: VynCICD — self-hosted CI/CD control plane (app, runner, optional bundled PostgreSQL)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.24.0-0"
+keywords:
+  - cicd
+  - kubernetes
+  - helm
+home: https://github.com/vynops/VynCICD
+sources:
+  - https://github.com/vynops/VynCICD

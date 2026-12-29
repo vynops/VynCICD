@@ -1,0 +1,159 @@
+# Default values for VynCICD. Secret VALUES never go here: reference existing Kubernetes Secrets instead.
+
+nameOverride: ""
+fullnameOverride: ""
+
+# Public base URL users reach VynCICD at (used for links in notifications and OAuth callbacks).
+publicUrl: ""
+
+imagePullSecrets: []
+
+# Control-plane secrets, read from an existing Secret you create before installing:
+#   kubectl create secret generic vyncicd-secrets \
+#     --from-literal=VYNCICD_SECRET="$(openssl rand -hex 32)" \
+#     --from-literal=RUNNER_SECRET="$(openssl rand -hex 32)" \
+#     --from-literal=VYNCICD_ENCRYPTION_KEY="$(openssl rand -hex 32)"
+secrets:
+  existingSecret: ""          # required
+  keys:
+    sessionSecret: VYNCICD_SECRET
+    runnerSecret: RUNNER_SECRET
+    encryptionKey: VYNCICD_ENCRYPTION_KEY
+
+# PostgreSQL. Off by default: VynCICD keeps its data in files on the data volume.
+# When enabled, VYNCICD_DATABASE_URL is read from an existing Secret and schema migrations
+# (node ops/postgres/pg-tool.mjs migrate) run as a pre-install/pre-upgrade hook.
+database:
+  enabled: false
+  existingSecret: ""          # Secret holding the connection URL, e.g. postgres://user:pass@host:5432/vyncicd
+  urlKey: VYNCICD_DATABASE_URL
+
+# Optional single-instance PostgreSQL inside the release (for evaluation; prefer a managed database).
+# Requires database.enabled=true and a URL pointing at <release>-vyncicd-postgresql:5432.
+postgresql:
+  enabled: false
+  image:
+    repository: postgres
+    tag: "16-alpine"
+    pullPolicy: IfNotPresent
+  existingSecret: ""          # Secret with POSTGRES_PASSWORD
+  passwordKey: POSTGRES_PASSWORD
+  username: vyncicd
+  database: vyncicd
+  persistence:
+    size: 10Gi
+    storageClass: ""
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { cpu: "1", memory: 1Gi }
+
+# Kubeconfigs of the target clusters, mounted read-only into the app and runner at
+# /etc/vyncicd/kubeconfigs/<key>. Register clusters in VynCICD with that absolute path.
+kubeconfigs:
+  existingSecret: ""
+  mountPath: /etc/vyncicd/kubeconfigs
+
+app:
+  image:
+    repository: ghcr.io/vynops/vyncicd
+    tag: ""                   # defaults to .Chart.AppVersion
+    pullPolicy: IfNotPresent
+  # Storage is single-writer: always exactly one replica, replaced with the Recreate strategy.
+  port: 3050
+  readOnlyRootFilesystem: true
+  extraEnv: []
+  resources:
+    requests: { cpu: 250m, memory: 512Mi }
+    limits: { cpu: "2", memory: 2Gi }
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+  livenessProbe:
+    initialDelaySeconds: 20
+    periodSeconds: 20
+    timeoutSeconds: 5
+    failureThreshold: 6
+  readinessProbe:
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+runner:
+  enabled: true
+  replicas: 1
+  image:
+    repository: ghcr.io/vynops/vyncicd-runner
+    tag: ""                   # defaults to .Chart.AppVersion
+    pullPolicy: IfNotPresent
+  pollIntervalMs: 5000
+  readOnlyRootFilesystem: true
+  workspaceSizeLimit: 20Gi
+  extraEnv: []
+  resources:
+    requests: { cpu: 250m, memory: 512Mi }
+    limits: { cpu: "2", memory: 4Gi }
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+service:
+  type: ClusterIP
+  port: 3050
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  host: vyncicd.example.com
+  tls:
+    enabled: false
+    secretName: ""
+
+persistence:
+  # JSON stores, audit log and the encrypted vault (/app/data). ReadWriteOnce: the backup hook is
+  # scheduled onto the app's node so it can mount the same volume.
+  data:
+    existingClaim: ""
+    size: 5Gi
+    storageClass: ""
+    accessMode: ReadWriteOnce
+  # Pipeline artifacts (/app/artifacts, exported as VYNCICD_ARTIFACTS_DIR).
+  artifacts:
+    enabled: true
+    existingClaim: ""
+    size: 20Gi
+    storageClass: ""
+    accessMode: ReadWriteOnce
+
+# Pre-upgrade backup of the data volume (file storage only): node ops/backup/backup.mjs backup.
+# Archives go to the <fullname>-snapshots PVC (created when backups are enabled) unless existingClaim is set.
+# Copy them off the cluster regularly; they contain the vault encryption key.
+backup:
+  enabled: true
+  keep: 14
+  existingClaim: ""
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { cpu: 500m, memory: 512Mi }
+
+migrations:
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { cpu: 500m, memory: 512Mi }
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: ["ALL"]

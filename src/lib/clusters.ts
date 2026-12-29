@@ -5,6 +5,7 @@ import {
   loadClusters, loadEnvironments, loadPipelines,
   type Cluster, type ClusterCheck, type Environment, type EnvType, type Pipeline,
 } from '@/lib/data-store'
+import { deployDefinitionProblems, normalizeDeployFields } from '@/lib/deploy-spec'
 
 export const NAME_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/
 export const ENV_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/
@@ -118,7 +119,10 @@ export function deployStageProblems(
     .filter(s => s.type === 'deploy')
     .flatMap(s => {
       const target = resolveDeployTarget(s.environment, envs, clusters)
-      return target.ok ? [] : [`Stage "${s.name}": ${target.reason}`]
+      return [
+        ...(target.ok ? [] : [`Stage "${s.name}": ${target.reason}`]),
+        ...deployDefinitionProblems(s).map(p => `Stage "${s.name}": ${p}`),
+      ]
     })
 }
 
@@ -127,7 +131,7 @@ export function normalizeStages(stages: Pipeline['stages'] | undefined): Pipelin
   return (stages ?? []).map(s => {
     const { clusterName: _legacyCluster, ...rest } = s
     void _legacyCluster
-    return s.type === 'deploy' ? { ...rest, environment: s.environment?.trim() || undefined } : rest
+    return s.type === 'deploy' ? normalizeDeployFields({ ...rest, environment: s.environment?.trim() || undefined }) : rest
   })
 }
 
@@ -144,7 +148,7 @@ export function environmentsUsingCluster(name: string, envs: Environment[] = loa
 }
 
 const ENV_TYPES: EnvType[] = ['development', 'staging', 'production', 'preview', 'custom']
-export type EnvironmentInput = Pick<Environment, 'name' | 'type' | 'url' | 'clusterName' | 'protected' | 'requiresApproval' | 'approvers'>
+export type EnvironmentInput = Pick<Environment, 'name' | 'type' | 'url' | 'clusterName' | 'protected' | 'requiresApproval' | 'approvers' | 'promotesTo'>
 
 /** Validate environment input against existing environments and registered clusters. */
 export function validateEnvironment(
@@ -170,6 +174,11 @@ export function validateEnvironment(
   const approvers = Array.isArray(b.approvers)
     ? b.approvers.filter((a): a is string => typeof a === 'string' && !!a.trim()).map(a => a.trim())
     : []
+  const promotesTo = typeof b.promotesTo === 'string' && b.promotesTo.trim() ? b.promotesTo.trim() : undefined
+  if (promotesTo) {
+    const problem = promotionOrderProblem(name, promotesTo, envs, selfId)
+    if (problem) return { error: problem, status: 400 }
+  }
   return {
     value: {
       name, type, clusterName,
@@ -177,6 +186,26 @@ export function validateEnvironment(
       protected: typeof b.protected === 'boolean' ? b.protected : type === 'production' || type === 'staging',
       requiresApproval,
       approvers: requiresApproval ? approvers : [],
+      ...(promotesTo ? { promotesTo } : {}),
     },
   }
+}
+
+/** Why `name` may not promote to `promotesTo`: unknown target, itself, or a loop in the promotion order. */
+export function promotionOrderProblem(name: string, promotesTo: string, envs: Environment[], selfId?: string): string | null {
+  const others = envs.filter(e => e.id !== selfId)
+  if (promotesTo.toLowerCase() === name.toLowerCase()) return 'An environment cannot promote to itself.'
+  if (!others.some(e => e.name === promotesTo)) return `Promotion target "${promotesTo}" does not exist.`
+  const seen = new Set<string>([name])
+  for (let next: string | undefined = promotesTo; next; next = others.find(e => e.name === next)?.promotesTo) {
+    if (seen.has(next)) return `Promoting "${name}" to "${promotesTo}" would create a loop in the promotion order.`
+    seen.add(next)
+  }
+  return null
+}
+
+/** The environment a deployment in `name` is promoted to next, if the promotion order defines one. */
+export function nextEnvironment(name: string, envs: Environment[] = loadEnvironments()): Environment | undefined {
+  const next = envs.find(e => e.name === name)?.promotesTo
+  return next ? envs.find(e => e.name === next) : undefined
 }

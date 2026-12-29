@@ -360,16 +360,18 @@ test('Gitea webhook verifies signatures with the secret saved in settings', asyn
   assert.notEqual((await post(sign('saved-secret'))).status, 401)
 })
 
-test('rollback endpoint reports unsupported execution without claiming success', async () => {
+test('rollback endpoint requires an editor and does not change anything when denied', async () => {
+  const { NextResponse } = require('next/server')
+  const audits = []
   const route = loadRoute('src/app/api/deployments/[id]/rollback/route.ts', {
-    '@/lib/auth': { requireRole: async () => ({}) },
+    '@/lib/auth': { requireRole: async () => NextResponse.json({ error: 'Forbidden' }, { status: 403 }) },
+    '@/lib/audit-store': { recordAuditBestEffort: (...args) => audits.push(args.slice(0, 3)) },
+    '@/lib/promotion': { rollbackDeployment: () => { throw new Error('must not roll back') } },
   })
 
-  const response = await route.POST(new Request('http://localhost/api/deployments/deployment-a/rollback', { method: 'POST' }))
-  assert.equal(response.status, 501)
-  assert.deepEqual(await response.json(), {
-    error: 'Rollback execution is not configured; no rollback was performed.',
-  })
+  const response = await route.POST(new Request('http://localhost/api/deployments/deployment-a/rollback', { method: 'POST' }), { params: Promise.resolve({ id: 'deployment-a' }) })
+  assert.equal(response.status, 403)
+  assert.deepEqual(audits, [['anonymous', 'deployment.rollback', 'denied']])
 })
 
 test('release check compares the installed commit with the latest GitHub release', async t => {
