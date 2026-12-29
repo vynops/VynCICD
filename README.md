@@ -304,6 +304,7 @@ sync. Argo CD pipelines without an application are skipped and audited.
 | VynCICD | `3050` | via Nginx `80`/`443` | Dashboard and API |
 | Jenkins | `8080` | `0.0.0.0` | Jenkins web/API |
 | Docker Registry | `5050` | `127.0.0.1` only | Registry API on host (pods use `cicd-registry:5000`) |
+| Registry UI | `5051` | `127.0.0.1` only | Read-only image browser (`registry-ui`); open via SSH tunnel |
 | k3d-cicd API | `41815` host / `6443` cluster | `0.0.0.0` | Kubernetes API |
 | Gitea web | `3300` | `0.0.0.0` | Repository web/API |
 | Gitea SSH | `10022` | `0.0.0.0` | Git over SSH |
@@ -2205,6 +2206,20 @@ sudo docker logs --tail 100 cicd-registry
 ```
 
 The host-side runner commonly uses `localhost:5050`. Kubernetes pods commonly use `cicd-registry:5000`. Do not use host `localhost` from inside a pod.
+
+Optional read-only web UI (lists images, tags, digests and sizes; deletion disabled):
+
+```bash
+docker run -d --name registry-ui --restart unless-stopped --network k3d-cicd \
+  -p 127.0.0.1:5051:80 \
+  -e SINGLE_REGISTRY=true -e REGISTRY_TITLE="VynCICD Registry" \
+  -e NGINX_PROXY_PASS_URL=http://cicd-registry:5000 \
+  -e DELETE_IMAGES=false -e SHOW_CONTENT_DIGEST=true -e SHOW_CATALOG_NB_TAGS=true -e CATALOG_ELEMENTS_LIMIT=1000 \
+  joxit/docker-registry-ui:2.5.7
+```
+
+Keep it on loopback like the registry (it proxies the unauthenticated registry API). Open it with
+`ssh -L 5051:127.0.0.1:5051 <user>@<host>` and browse `http://localhost:5051`. Remove with `docker rm -f registry-ui`.
 
 ---
 
